@@ -95,18 +95,23 @@ test('test, edit and transfer stay on the controller without embedded cookies', 
   const calls = []
   const { handler } = await loadProxyHarness({
     apiUrl: 'http://api.invalid',
+    fetchImpl: async () => Response.json({ radarr: 'radarr' }),
     proxy: options => (req, _res, done) => {
       calls.push({ target: options.target, url: req.url, headers: { ...req.headers } })
       done()
     },
   })
   const id = 'a'.repeat(32)
-  for (const suffix of [id + '/test', id + '/edit/preview', id + '/edit/confirm', 'transfer/setup', 'transfer/restore', 'transfer/export']) {
+  const actions = [id + '/test', id + '/edit/preview', id + '/edit/confirm', 'transfer/setup', 'transfer/restore', 'transfer/export']
+  for (const suffix of actions.flatMap(action => [action, action + '?x=1', action + '/', action + '/?x=1'])) {
     const url = '/api/process/external-connections/' + suffix
-    const headers = { cookie: 'dumb_ui_service=radarr', referer: 'https://example.test/ui/radarr/', 'if-match': '"' + id + '"' }
+    const headers = { host: 'example.test', cookie: 'dumb_ui_service=radarr', 'x-dumb-ui-service': 'radarr', authorization: 'Bearer fixture', referer: 'https://example.test/ui/radarr/', 'if-match': '"' + id + '"' }
     await handler({ node: { req: { url, method: 'POST', headers }, res: { setHeader() {} } } })
     assert.equal(calls.at(-1).target, 'http://api.invalid')
+    assert.equal(calls.at(-1).url, url)
     assert.equal(calls.at(-1).headers.cookie, undefined)
+    assert.equal(calls.at(-1).headers['x-dumb-ui-service'], undefined)
+    assert.equal(calls.at(-1).headers.authorization, 'Bearer fixture')
     assert.equal(calls.at(-1).headers['if-match'], '"' + id + '"')
   }
 })

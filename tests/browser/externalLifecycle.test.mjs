@@ -34,6 +34,7 @@ async function open(t, engine) {
   await page.addInitScript(value => {
     window.__setupWizardInput = value
     sessionStorage.setItem('dumb_access_token', 'fixture')
+    sessionStorage.setItem('dumb_refresh_token', 'fixture-refresh')
   }, input)
   const state = { calls: [], status: 0, row: { ...saved } }
   await page.route('**/api/process/external-connections**', async route => {
@@ -159,6 +160,12 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await button('Confirm connection').click()
     await dialog.getByText('Downloader', { exact: true }).waitFor()
     assert.equal(state.calls.at(-1).path, '/confirm')
+    await button('Backup and recovery').click()
+    await field('Passphrase').fill(phrase)
+    await page.route('**/api/auth/refresh', route => route.fulfill({ json: { access_token: 'new-fixture-session', refresh_token: 'new-refresh' } }))
+    await page.evaluate(() => setupWizard.refreshSession())
+    assert.equal(await dialog.count(), 0)
+    assert.equal(await page.locator('input[name="passphrase"]').count(), 0)
     await checkPrivate()
   })
 }

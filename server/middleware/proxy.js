@@ -675,7 +675,7 @@ export default defineEventHandler(async (event) => {
 
   // Management forms carry credentials or private recovery definitions.
   // Never let a stale embedded view choose the destination.
-  if (/^\/api\/process\/external-connections\/(?:transfer\/(?:export|restore|setup)|[0-9a-f]{32}\/(?:test|edit\/(?:preview|confirm)))$/.test(event.node.req.url)) {
+  if (/^\/api\/process\/external-connections\/(?:transfer\/(?:export|restore|setup)|[0-9a-f]{32}\/(?:test|edit\/(?:preview|confirm)))\/?(?:\?|$)/.test(event.node.req.url)) {
     delete event.node.req.headers.cookie;
     delete event.node.req.headers['x-dumb-ui-service'];
     event.node.res.setHeader('Cache-Control', 'private, no-store');

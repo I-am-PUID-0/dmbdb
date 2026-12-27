@@ -59,6 +59,7 @@ function close() {
   reset()
   dialog.value?.close()
   window.removeEventListener('storage', sessionChanged)
+  window.removeEventListener('dumb:session-change', sessionChanged)
   window.removeEventListener('pagehide', close)
 }
 function sessionChanged() {
@@ -104,6 +105,7 @@ function load() {
   reset()
   if (!dialog.value.open) dialog.value.showModal()
   window.addEventListener('storage', sessionChanged)
+  window.addEventListener('dumb:session-change', sessionChanged)
   window.addEventListener('pagehide', close)
   run('load', async api => {
     const result = await api.list()
