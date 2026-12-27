@@ -111,3 +111,31 @@ test('administration traffic stays on DUMB even with an embedded referer and coo
   }
   assert.doesNotMatch(JSON.stringify([logs, errors]), /private-policy-fixture/)
 })
+
+test('a full 256 KiB storage document fits preview and apply, but an oversized document does not', async () => {
+  const document = { version: 1, locations: Array.from({ length: 64 }, (_, i) => ({
+    id: 'area' + i, kind: 'downloads', label: 'Downloads ' + i, controller_path: '/srv/location-' + i, views: [],
+  })) }
+  const size = value => Buffer.byteLength(JSON.stringify(value))
+  // Distribute the remaining UTF-8 bytes over distinct, legal path components.
+  let remaining = 262144 - size(document)
+  document.locations.forEach((item, i) => {
+    const bytes = Math.floor(remaining / (document.locations.length - i))
+    item.controller_path += ('/' + 'a'.repeat(249)).repeat(16).slice(0, bytes)
+    remaining -= bytes
+  })
+  assert.equal(size(document), 262144)
+  const current = { ...state, roots: document.locations.map(item => item.controller_path) }
+  const sizes = []
+  const admin = administration(async (path, config) => {
+    sizes.push(size(config.body))
+    return path.endsWith('/preview') ? { document, confirmation: 'r'.repeat(43) } : { ...current, storage: document }
+  })
+  const review = await admin.preview(current, 'storage', document, [])
+  await admin.apply(current, 'storage', review, [], true)
+  assert.equal(sizes.length, 2)
+  assert.ok(sizes.every(bytes => bytes > 262144 && bytes <= 262144 + 512))
+  document.locations[0].label += 'a'
+  await assert.rejects(admin.preview(current, 'storage', document, []))
+  assert.equal(sizes.length, 2)
+})

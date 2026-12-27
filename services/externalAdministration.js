@@ -1,3 +1,7 @@
+const MAX_STORAGE_BYTES = 256 * 1024
+// Authorization and consent wrap, but do not enlarge, the document itself.
+const MAX_ADMIN_POST_BYTES = MAX_STORAGE_BYTES + 512
+
 // This interface can replace complete documents. Reject unknown document keys
 // rather than silently dropping a grant or declaration introduced by a later API.
 export const administrationSupported = caps =>
@@ -40,7 +44,7 @@ function policy(document) {
 
 function storage(document) {
   check(exact(document, ['version', 'locations']) && document.version === 1 &&
-    Array.isArray(document.locations) && document.locations.length <= 64 && bytes(document) <= 262144)
+    Array.isArray(document.locations) && document.locations.length <= 64 && bytes(document) <= MAX_STORAGE_BYTES)
   check(distinct(document.locations.map(item => item?.id)))
   for (const item of document.locations) {
     check(exact(item, ['id', 'kind', 'label', 'controller_path', 'views']) &&
@@ -107,7 +111,7 @@ export function diagnosticResult(data) {
 
 export function administration(request) {
   const post = async (path, revision, body) => {
-    check(validRevision(revision) && bytes(body) <= 262144)
+    check(validRevision(revision) && bytes(body) <= MAX_ADMIN_POST_BYTES)
     return request('/admin/' + path, { method: 'POST', headers: { 'If-Match': '"' + revision + '"' }, body })
   }
   return {
