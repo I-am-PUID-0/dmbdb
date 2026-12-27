@@ -22,13 +22,14 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     const receipt = { confirmation: 'a'.repeat(64), revision: 'b'.repeat(64) }
     page.on('pageerror', error => errors.push(error.message))
     let failure = false
+    let listStatus = 200
     const nodeList = [{ id: 'offline', can_manage: false }, { id: 'observer', can_manage: false }, { id: 'worker', can_manage: true }]
     await page.route('**/api/process/external-connections**', async route => {
       const request = route.request()
       const path = new URL(request.url()).pathname.slice('/api/process/external-connections'.length)
       const body = request.postDataJSON()
       calls.push({ path, method: request.method(), body })
-      if (path === '/nodes') return route.fulfill({ json: { nodes: nodeList } })
+      if (path === '/nodes') return route.fulfill({ status: listStatus, json: { nodes: nodeList } })
       if (path === '/nodes/offline') return route.fulfill({ status: 502, json: { detail: 'private-agent-address' } })
       if (request.method() === 'GET') return route.fulfill({ json: {
         version: 1, arch: 'arm64', node: path.slice('/nodes/'.length),
@@ -102,11 +103,23 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.equal(calls.filter(item => item.path.endsWith('/apply')).length, 4)
     assert.equal(calls.every(item => item.path.startsWith('/nodes')), true)
     failure = false
+    const permitted = nodeList.splice(0)
     await button('Close').click()
     await page.getByRole('button', { name: 'Remote agents', exact: true }).click()
-    await dialog.getByText(/An earlier action may have run/).waitFor()
+    await dialog.getByText('No permitted agents.').waitFor()
+    assert.equal(await dialog.getByText(/An earlier action may have run/).count(), 1)
+    assert.equal(await button('Acknowledge inspection').isDisabled(), true)
+    await button('Close').click()
+    listStatus = 503
+    await page.getByRole('button', { name: 'Remote agents', exact: true }).click()
+    await dialog.getByText(/agent is unavailable/).waitFor()
+    assert.equal(await dialog.getByText(/An earlier action may have run/).count(), 1)
+    assert.equal(await button('Acknowledge inspection').isDisabled(), true)
     await dialog.getByLabel('I checked the affected target and any temporary files').check()
     await button('Acknowledge inspection').click()
+    nodeList.push(...permitted)
+    listStatus = 200
+    await button('Reload agents').click()
     await select('worker')
     await button('Review probe').click()
     await dialog.getByLabel('I approve this action on the selected agent').check()

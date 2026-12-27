@@ -5,6 +5,7 @@ import { mappingsSupported } from '~/helper/externalMappings.js'
 import ExternalConnectionForm from './ExternalConnectionForm.vue'
 import ExternalTransfer from './ExternalTransfer.vue'
 import { editingSupported, enrollmentFamilies, familyNames, supportsArrTools, transferSupported } from '~/helper/externalFamilies.js'
+import { connectionInspection } from '~/helper/pendingInspection.js'
 import { authRepository } from '~/services/auth.js'
 import {
   connectionFailureMessage, externalActivitySupported, externalConnections, externalConnectionsSupported,
@@ -38,6 +39,12 @@ const error = ref('')
 const notice = ref('')
 const family = key => familyNames[key]
 const auth = authRepository()
+const interrupted = ref(false)
+function acknowledgeConnectionCheck() {
+  if (busy.value) return
+  connectionInspection.write(false)
+  interrupted.value = false
+}
 
 // Keep credentials out of Pinia, setup payloads, browser storage and URLs.
 // Only the exact inputs from the read-only test can be confirmed.
@@ -78,6 +85,7 @@ onBeforeUnmount(close)
 async function run(action, work) {
   if (busy.value || !supported.value) return
   const controller = new AbortController()
+  const writing = ['confirm', 'editConfirm', 'disconnect', 'mappingApply', 'adminSave'].includes(action)
   pending = controller
   busy.value = action === 'editConfirm' ? 'confirm' : action
   error.value = notice.value = ''
@@ -85,12 +93,21 @@ async function run(action, work) {
     const bearer = auth.getAccessToken()
     if (action === 'load') session = bearer
     if (session !== bearer) return close()
+    // A refresh, navigation or session change can hide the reply after
+    // dispatch. Persist no details, only that the operator should verify it.
+    if (writing) connectionInspection.write(true)
     const apply = await work(externalConnections(bearer, controller.signal, props.capabilities))
     if (controller.signal.aborted) return
     if (session !== auth.getAccessToken()) return close()
     apply()
+    if (writing && !interrupted.value) connectionInspection.write(false)
   } catch (failure) {
     if (controller.signal.aborted) return
+    if (writing && !interrupted.value) {
+      interrupted.value = ![401, 403, 404, 412, 422, 428].includes(failure?.status) &&
+        (failure?.status !== 409 || action === 'mappingApply')
+      connectionInspection.write(interrupted.value)
+    }
     reset()
     error.value = connectionFailureMessage(failure?.status, action)
   } finally {
@@ -103,6 +120,7 @@ async function run(action, work) {
 function load() {
   if (busy.value) return
   reset()
+  interrupted.value = connectionInspection.read()
   if (!dialog.value.open) dialog.value.showModal()
   window.addEventListener('storage', sessionChanged)
   window.addEventListener('dumb:session-change', sessionChanged)
@@ -215,6 +233,10 @@ function disconnect() {
     <button type="button" class="action" aria-haspopup="dialog" @click="load">Connect an existing service</button>
     <p class="mt-1">Manage external services without installing another instance or changing local setup.</p>
     <dialog ref="dialog" aria-label="External connections" @cancel.prevent="!saving && close()">
+      <section v-if="interrupted" class="space-y-2 rounded-lg border border-amber-600 p-3">
+        <p role="alert">An earlier connection change may have been applied. Verify the saved connections and settings. For a path mapping, check the external app before retrying.</p>
+        <button type="button" class="action" :disabled="!!busy" @click="acknowledgeConnectionCheck">Acknowledge connection check</button>
+      </section>
       <div class="flex items-center justify-between gap-3">
         <h2 class="text-lg font-semibold">External connections</h2>
         <button type="button" class="action" :disabled="saving" @click="close">Close</button>

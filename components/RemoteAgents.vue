@@ -1,23 +1,6 @@
-<script>
-// The tab can have only one unresolved mutation. Never save a peer, target,
-// account, receipt, result or action where another session could recover it.
-const pendingKey = 'dumb.agent-inspection.v1'
-let pendingInMemory = false
-function inspectionPending() {
-  try { return pendingInMemory || sessionStorage.getItem(pendingKey) === '1' }
-  catch { return pendingInMemory }
-}
-function markPending(value) {
-  pendingInMemory = value
-  try {
-    if (value) sessionStorage.setItem(pendingKey, '1')
-    else sessionStorage.removeItem(pendingKey)
-  } catch { /* Preserve the warning in memory when browser storage is disabled. */ }
-}
-</script>
-
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { agentInspection } from '~/helper/pendingInspection.js'
 import { authRepository } from '~/services/auth.js'
 import { externalConnections } from '~/services/externalConnections.js'
 import { actionNames, agentProblem, agentsSupported, changes, uncertainApply } from '~/services/remoteAgents.js'
@@ -36,12 +19,12 @@ const consent = ref(false)
 const result = ref(null)
 const failure = ref('')
 const busy = ref('')
-const unresolved = ref(inspectionPending())
+const unresolved = ref(agentInspection.read())
 const inspected = ref(false)
 function inspection(value) {
   unresolved.value = value
   inspected.value = false
-  markPending(value)
+  agentInspection.write(value)
 }
 function acknowledge() {
   if (!inspected.value || busy.value) return
@@ -117,7 +100,7 @@ async function run(task, work) {
 }
 function open() {
   if (busy.value) return
-  unresolved.value = inspectionPending()
+  unresolved.value = agentInspection.read()
   if (!dialog.value.open) dialog.value.showModal()
   window.addEventListener('storage', sessionChanged)
   window.addEventListener('dumb:session-change', sessionChanged)
@@ -144,7 +127,7 @@ function inspect(target, action) {
   if (busy.value || !node.value || !inventory.value?.targets.includes(target)) return
   discard()
   const changing = changes[target.kind].includes(action)
-  if (changing && inspectionPending()) return
+  if (changing && agentInspection.read()) return
   run(changing ? 'preview' : 'read', async api => {
     const value = changing ? await api.preview(node.value, target, action) : await api.read(node.value, target, action)
     return () => {
@@ -160,7 +143,7 @@ function inspect(target, action) {
   })
 }
 function apply() {
-  if (busy.value || !consent.value || !current.value || !review.value || inspectionPending()) return
+  if (busy.value || !consent.value || !current.value || !review.value || agentInspection.read()) return
   const { target, action } = current.value
   const receipt = review.value
   const approved = consent.value
@@ -225,7 +208,7 @@ function apply() {
         </template>
       </section>
       <template v-else>
-        <section v-if="unresolved && nodes.length" class="space-y-2 rounded-lg border border-amber-600 p-3">
+        <section v-if="unresolved" class="space-y-2 rounded-lg border border-amber-600 p-3">
           <p role="alert">An earlier action may have run. Inspect the affected target on the host and check for temporary files. A healthy status does not prove the action completed.</p>
           <label><input v-model="inspected" type="checkbox" /> I checked the affected target and any temporary files</label>
           <button class="action" type="button" :disabled="!inspected" @click="acknowledge">Acknowledge inspection</button>
