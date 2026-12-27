@@ -126,7 +126,7 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
   })
 }
 
-test('an uncertain probe retains a generic warning across tabs, closing, reload and a lost response', { timeout: 90000 }, async t => {
+test('an uncertain probe retains the reviewed pair through navigation and never uses a replacement declaration', { timeout: 90000 }, async t => {
   const browser = await chromium.launch()
   t.after(() => browser.close())
   const page = await browser.newPage()
@@ -135,6 +135,7 @@ test('an uncertain probe retains a generic warning across tabs, closing, reload 
     sessionStorage.setItem('dumb_access_token', 'fixture')
   }, setup)
   let checks = 0
+  let changed = false
   await page.route('**/api/process/external-connections**', async route => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/diagnostics')) {
@@ -143,9 +144,11 @@ test('an uncertain probe retains a generic warning across tabs, closing, reload 
       return route.fulfill({ json: { ...diagnostics, cleanup_complete: false } })
     }
     if (path.endsWith('/admin')) return route.fulfill({ json: {
-      revision: '4'.repeat(64), protected_principals: [principal], access: { version: 1, inspect: [], manage: [principal] },
-      roots: ['/private-one', '/private-two'], allow_probes: true, allow_write_probes: true,
-      storage: { version: 1, locations: ['one', 'two'].map(id => ({ id, label: id, kind: 'library', controller_path: '/private-' + id, views: [] })) },
+      revision: (changed ? '5' : '4').repeat(64), protected_principals: [principal], access: { version: 1, inspect: [], manage: [principal] },
+      roots: ['/private-one', '/private-three', '/private-two', '/replacement'], allow_probes: true, allow_write_probes: true,
+      storage: { version: 1, locations: ['one', 'three', 'two'].map(id => ({
+        id, label: id, kind: 'library', controller_path: changed && id === 'one' ? '/replacement' : '/private-' + id, views: [],
+      })) },
     } })
     return route.fulfill({ json: { can_manage: true, services: [] } })
   })
@@ -167,6 +170,19 @@ test('an uncertain probe retains a generic warning across tabs, closing, reload 
     await dialog.getByText(/Temporary file cleanup is unconfirmed/).waitFor()
     assert.equal(await button('Run diagnostics').count(), 0)
     assert.equal(await button('Acknowledge cleanup').isDisabled(), true)
+    assert.equal(await button('Storage').isDisabled(), true)
+    const text = await dialog.innerText()
+    assert.match(text, /Original source: location 1/)
+    assert.match(text, /Original destination: location 3/)
+    assert.match(text, /4{64}/)
+    if (changed) {
+      assert.match(text, /storage\.previous\.json/)
+      assert.doesNotMatch(text, /replacement|private-one|private-two/)
+    } else {
+      assert.match(text, /\/private-one/)
+      assert.match(text, /\/private-two/)
+      assert.doesNotMatch(text, /\/private-three/)
+    }
   }
   await page.goto(fixture.origin)
   await open()
@@ -181,14 +197,74 @@ test('an uncertain probe retains a generic warning across tabs, closing, reload 
   await page.reload()
   await open()
   await blocked()
+  const marker = await page.evaluate(() => JSON.parse(sessionStorage.getItem('dumb.external.probe-cleanup-pending.v1')))
+  assert.deepEqual(marker, { revision: '4'.repeat(64), source: 0, destination: 2 })
   await dialog.getByLabel('I verified cleanup on the controller').check()
   await button('Acknowledge cleanup').click()
   assert.equal(await button('Run diagnostics').isDisabled(), true)
   await run()
   await dialog.getByText(/Check incomplete/).waitFor()
+  changed = true
   await button('Close').click()
   await open()
   await blocked()
   assert.equal(checks, 2)
   assert.doesNotMatch(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])), /private-one|private-two|local:operator|private-probe-fixture/)
+})
+
+test('disabled or non-persistent tab storage prevents write probes before dispatch, including after reload', { timeout: 60000 }, async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.addInitScript(value => {
+    window.__setupWizardInput = value
+    sessionStorage.setItem('dumb_access_token', 'fixture')
+    const set = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (this === sessionStorage && key.startsWith('dumb.external.probe')) {
+        if (location.hash === '#silent') return
+        throw new DOMException('Storage unavailable', 'QuotaExceededError')
+      }
+      return set.call(this, key, value)
+    }
+  }, setup)
+  const calls = []
+  await page.route('**/api/process/external-connections**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/diagnostics')) {
+      calls.push(route.request().postDataJSON())
+      return route.fulfill({ json: diagnostics })
+    }
+    if (path.endsWith('/admin')) return route.fulfill({ json: {
+      revision: '7'.repeat(64), protected_principals: [principal], access: { version: 1, inspect: [], manage: [principal] },
+      roots: ['/areas/a', '/areas/b'], allow_probes: true, allow_write_probes: true,
+      storage: { version: 1, locations: ['a', 'b'].map(id => ({ id, label: id, kind: 'library', controller_path: '/areas/' + id, views: [] })) },
+    } })
+    return route.fulfill({ json: { can_manage: true, services: [] } })
+  })
+  const dialog = page.locator('dialog[open]')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  await page.goto(fixture.origin)
+  for (const mode of ['throw', 'silent']) {
+    if (mode === 'silent') {
+      await page.evaluate(() => { location.hash = 'silent' })
+      await page.reload()
+    }
+    await page.getByRole('button', { name: 'Connect an existing service', exact: true }).click()
+    await button('Administration').click()
+    await button('Diagnostics').click()
+    await dialog.getByRole('combobox', { name: 'Source location' }).selectOption('a')
+    await dialog.getByRole('combobox', { name: 'Destination location' }).selectOption('b')
+    await dialog.getByLabel('Allow temporary writes and link tests').check()
+    await dialog.getByLabel('I approve this controller-only check').check()
+    await button('Run diagnostics').click()
+    await dialog.getByText(/No write probe was sent|Controller results/).waitFor()
+    assert.deepEqual(calls, [])
+    assert.equal(await dialog.getByLabel('I approve this controller-only check').isChecked(), false)
+  }
+  await dialog.getByLabel('Allow temporary writes and link tests').uncheck()
+  await dialog.getByLabel('I approve this controller-only check').check()
+  await button('Run diagnostics').click()
+  await dialog.getByText('Controller results').waitFor()
+  assert.deepEqual(calls.map(item => item.allow_write), [false])
 })

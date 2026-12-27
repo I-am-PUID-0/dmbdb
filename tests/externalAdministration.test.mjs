@@ -167,3 +167,35 @@ test('management query and slash variants remain controller-owned before embedde
   }
   assert.doesNotMatch(JSON.stringify([logs, errors]), /example-session/)
 })
+
+test('cleanup references survive failed removal and never match a new declaration revision', async t => {
+  const { pendingCleanup, reserveCleanup, clearCleanup, originalLocations } = await import('../helper/probeCleanup.js')
+  let stored = null
+  let mode = 'write'
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem() { if (mode === 'unreadable') throw new Error('Unavailable'); return stored },
+    setItem(_, value) { stored = value },
+    removeItem() { if (mode === 'remove') stored = null },
+  } })
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'sessionStorage', descriptor)
+    else delete globalThis.sessionStorage
+  })
+  const marker = reserveCleanup(state, 'library', 'incoming')
+  assert.deepEqual(marker, { revision: state.revision, source: 1, destination: 0 })
+  assert.equal(originalLocations(state, marker).source.id, 'library')
+  assert.equal(originalLocations({ ...state, revision: 'e'.repeat(64) }, marker), null)
+  assert.equal(clearCleanup(), false)
+  assert.deepEqual(pendingCleanup(), marker)
+  assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
+  mode = 'remove'
+  assert.equal(clearCleanup(), true)
+  assert.equal(pendingCleanup(), null)
+  stored = '1'
+  assert.deepEqual(pendingCleanup(), {})
+  assert.equal(originalLocations(state, pendingCleanup()), null)
+  mode = 'unreadable'
+  assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
+  assert.equal(stored, '1')
+})

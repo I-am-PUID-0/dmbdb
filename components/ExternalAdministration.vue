@@ -1,24 +1,7 @@
-<script>
-// A generic warning belongs to the tab, not to the editable document or a
-// transient diagnostics result. Never retain paths, identities or probe data.
-const cleanupKey = 'dumb.external.probe-cleanup-pending.v1'
-let pendingInMemory = false
-function cleanupPending() {
-  try { return pendingInMemory || sessionStorage.getItem(cleanupKey) === '1' }
-  catch { return pendingInMemory }
-}
-function markCleanup(required) {
-  pendingInMemory = required
-  try {
-    if (required) sessionStorage.setItem(cleanupKey, '1')
-    else sessionStorage.removeItem(cleanupKey)
-  } catch { /* Keep the in-memory warning across navigation if storage is blocked. */ }
-}
-</script>
-
 <script setup>
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { grants, validAccount, validateReplacement } from '~/services/externalAdministration.js'
+import { clearCleanup, originalLocations, pendingCleanup, reserveCleanup } from '~/helper/probeCleanup.js'
 import ExternalStorageEditor from './ExternalStorageEditor.vue'
 
 const props = defineProps({ initial: Object, services: Array, run: Function, busy: String })
@@ -32,12 +15,19 @@ const approval = ref(false)
 const review = ref(null)
 const message = ref('')
 const invalid = ref('')
-const cleanupRequired = ref(cleanupPending())
+const cleanup = ref(pendingCleanup())
+const pair = computed(() => originalLocations(state.value, cleanup.value))
+const blockedStorage = () => tab.value === 'storage' && (cleanup.value || pendingCleanup())
 const checkedCleanup = ref(false)
 function acknowledge() {
   if (!checkedCleanup.value || props.busy) return
-  markCleanup(false)
-  checkedCleanup.value = cleanupRequired.value = approval.value = write.value = false
+  if (!clearCleanup()) {
+    invalid.value = 'Could not clear the cleanup marker. Restore storage for this tab and acknowledge again.'
+    return
+  }
+  invalid.value = ''
+  cleanup.value = null
+  checkedCleanup.value = approval.value = write.value = false
   result.value = null
 }
 const source = ref('')
@@ -98,7 +88,7 @@ function add() {
   account.value = ''
 }
 function preview() {
-  if (!dirty.value || props.busy) return
+  if (!dirty.value || props.busy || blockedStorage()) return
   cancel()
   try { validateReplacement(state.value, tab.value, draft.value, props.services) } catch {
     invalid.value = 'Check the identifiers, protected accounts, paths and connection revisions.'
@@ -116,7 +106,7 @@ function preview() {
   })
 }
 function save() {
-  if (props.busy || !review.value || !approval.value) return
+  if (props.busy || !review.value || !approval.value || blockedStorage()) return
   const reviewed = review.value
   const consent = approval.value
   cancel()
@@ -130,23 +120,27 @@ function save() {
   })
 }
 function diagnose() {
-  if (props.busy || !approval.value || cleanupRequired.value || cleanupPending()) return
+  if (props.busy || !approval.value || cleanup.value || pendingCleanup()) return
   result.value = null
+  invalid.value = ''
   props.run('adminCheck', async api => {
-    // Mark an active write before sending: navigation or a lost response
-    // must not be taken as proof that disposable files were removed.
-    if (write.value) markCleanup(true)
+    // Verify the tab can retain a recovery reference before authorizing
+    // disposable writes. A read-only check never needs a marker.
+    const active = write.value
+    const marker = active ? reserveCleanup(state.value, source.value, destination.value) : null
+    if (active && !marker) return () => {
+      approval.value = write.value = false
+      invalid.value = 'No write probe was sent. Enable storage for this tab or run a read-only check.'
+    }
     let outcome
     try {
-      outcome = await api.admin.diagnose(state.value, source.value, destination.value, write.value, approval.value)
+      outcome = await api.admin.diagnose(state.value, source.value, destination.value, active, approval.value)
     } catch (error) {
-      if ([401, 403, 409, 412, 413, 422, 428].includes(error?.status)) markCleanup(false)
-      else if (error?.status === 503) markCleanup(true)
+      if (active && [401, 403, 409, 412, 413, 422, 428].includes(error?.status)) clearCleanup()
       throw error
     }
     return () => {
-      cleanupRequired.value = !outcome.cleanup_complete
-      markCleanup(cleanupRequired.value)
+      if (active && (!outcome.cleanup_complete || !clearCleanup())) cleanup.value = marker
       result.value = outcome
       approval.value = false
     }
@@ -161,9 +155,9 @@ const answer = value => value === null ? 'Unknown' : value ? 'Yes' : 'No'
     <p v-if="busy" role="status">{{ busy === 'adminCheck' ? 'Checking storage…' : busy === 'adminSave' ? 'Saving changes…' : 'Validating changes…' }}</p>
     <template v-else>
       <div v-if="!review" class="flex flex-wrap gap-2">
-        <button v-for="(name, key) in sections" :key="key" type="button" class="action" :class="{ primary: tab === key }" :aria-pressed="tab === key" :disabled="!!dirty" @click="select(key)">{{ name }}</button>
+        <button v-for="(name, key) in sections" :key="key" type="button" class="action" :class="{ primary: tab === key }" :aria-pressed="tab === key" :disabled="!!dirty || (key === 'storage' && !!cleanup)" @click="select(key)">{{ name }}</button>
       </div>
-      <p v-if="cleanupRequired && tab !== 'diagnostics'" role="alert">A storage cleanup check is pending. Review Diagnostics before another probe.</p>
+      <p v-if="cleanup && tab !== 'diagnostics'" role="alert">Storage edits and new checks are paused. Review cleanup in Diagnostics.</p>
       <p v-if="message" role="status">{{ message }}</p>
       <p v-if="invalid" role="alert">{{ invalid }}</p>
       <template v-if="review">
@@ -184,15 +178,23 @@ const answer = value => value === null ? 'Unknown' : value ? 'Yes' : 'No'
       </template>
       <template v-else-if="tab === 'diagnostics'">
         <p>Only checks the controller’s view using the approved probe identity. Results do not prove remote access or a successful import.</p>
-        <div v-if="cleanupRequired" class="card space-y-2">
+        <div v-if="cleanup" class="card space-y-2">
           <p role="alert">Temporary file cleanup is unconfirmed. Inspect both controller locations and remove any leftover probe files before another check.</p>
+          <template v-if="cleanup.revision">
+            <p>Configuration revision: <code class="break-all">{{ cleanup.revision }}</code></p>
+            <p v-for="(name, key) in { source: 'Original source', destination: 'Original destination' }" :key="key">
+              {{ name }}: location {{ cleanup[key] + 1 }}
+              <template v-if="pair"> · {{ pair[key].label }} ({{ pair[key].id }}) · <code class="break-all">{{ pair[key].controller_path }}</code></template>
+            </p>
+          </template>
+          <p v-if="!pair">Do not use current paths. Reconcile the original locations against the matching private <code>storage.previous.json</code> or a retained host backup. Sort locations by ID, starting at 1. If unsure, leave cleanup pending.</p>
           <label><input v-model="checkedCleanup" type="checkbox" /> I verified cleanup on the controller</label>
           <button type="button" class="action" :disabled="!checkedCleanup" @click="acknowledge">Acknowledge cleanup</button>
         </div>
         <p v-if="!state.allow_probes">Diagnostics are disabled by the local operator.</p>
         <p v-else-if="state.storage.locations.length < 2">Declare two locations before running diagnostics.</p>
         <template v-else>
-          <form v-if="!cleanupRequired" class="space-y-3" @submit.prevent="diagnose" @change="result = null">
+          <form v-if="!cleanup" class="space-y-3" @submit.prevent="diagnose" @change="result = null">
             <label>Source location<select v-model="source" required @change="approval = false">
               <option disabled value="">Choose source</option>
               <option v-for="item in state.storage.locations" :key="item.id" :value="item.id">{{ item.label }} ({{ item.id }})</option>
