@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { chromium, firefox } from 'playwright'
+import { createSetupWizardFixture } from '../support/setupWizardFixture.mjs'
+
+let fixture
+before(async () => { fixture = await createSetupWizardFixture() })
+after(async () => { await fixture?.close() })
+
+const caps = { external_connections: true, external_connections_protocol: 1, external_connection_admin: true, external_connection_admin_protocol: 1 }
+const service = { service_key: 'radarr', label: 'Movies', id: 'a'.repeat(32), revision: 'b'.repeat(32) }
+const principal = 'local:operator'
+const receipt = 'r'.repeat(43)
+const setup = {
+  capabilities: caps, coreServices: [], coreCatalog: [],
+}
+const observation = { directory: 'verified', write: 'unknown', readback: 'unknown' }
+const diagnostics = { scope: 'controller_namespace', source: observation, destination: observation,
+  same_device: true, same_mount: null, hardlink: 'unknown', symlink: 'unknown', cleanup_complete: true }
+
+for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
+  test(name + ': protected grants, declared storage, opt-in checks and stale reviews stay isolated', { timeout: 90000 }, async t => {
+    const browser = await engine.launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage({ viewport: { width: 390, height: 820 } })
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    const state = {
+      revision: '1'.repeat(64), protected_principals: [principal], roots: ['/srv/downloads', '/media/complete', '/srv/library'],
+      access: { version: 1, inspect: [], manage: [principal], activity: [], mappings: [] },
+      storage: { version: 1, locations: [{ id: 'media', kind: 'library', label: 'Media', controller_path: '/srv/library', views: [] }] },
+      allow_probes: true, allow_write_probes: true,
+    }
+    const calls = []
+    let failure = 0
+    await page.addInitScript(input => {
+      window.__setupWizardInput = input
+      sessionStorage.setItem('dumb_access_token', 'fixture')
+    }, setup)
+    await page.route('**/api/process/external-connections**', async route => {
+      const request = route.request()
+      const suffix = new URL(request.url()).pathname.slice('/api/process/external-connections'.length)
+      if (!suffix) return route.fulfill({ json: { services: [service], can_manage: true } })
+      const body = request.postDataJSON()
+      calls.push({ suffix, match: request.headers()['if-match'], body })
+      if (failure) return route.fulfill({ status: failure, json: { detail: 'private-error' } })
+      if (suffix === '/admin') return route.fulfill({ json: state })
+      if (suffix === '/admin/diagnostics') return route.fulfill({ json: diagnostics })
+      if (suffix.endsWith('/preview')) return route.fulfill({ json: { document: body.document, confirmation: receipt } })
+      state[suffix.split('/').at(-1)] = body.document
+      state.revision = String(Number(state.revision[0]) + 1).repeat(64)
+      return route.fulfill({ json: state })
+    })
+    const dialog = page.locator('dialog[open]')
+    const button = name => dialog.getByRole('button', { name, exact: true })
+    const field = name => dialog.getByLabel(name, { exact: true })
+    const choose = name => dialog.getByRole('combobox', { name, exact: true })
+    const save = async () => {
+      await button('Preview changes').click()
+      await field('I approve this replacement').waitFor()
+      assert.equal(await button('Save changes').isDisabled(), true)
+      await field('I approve this replacement').check()
+      await button('Save changes').click()
+    }
+    await page.goto(fixture.origin)
+    await page.getByRole('button', { name: 'Connect an existing service', exact: true }).click()
+    await button('Administration').waitFor()
+    assert.deepEqual(calls, [])
+    await button('Administration').click()
+    const locked = dialog.getByRole('group', { name: /local:operator/ })
+    assert.equal(await locked.getByLabel('Manage').isDisabled(), true)
+    await field('Account').fill('oidc:reader')
+    await button('Add account').click()
+    await dialog.getByRole('group', { name: 'oidc:reader' }).getByLabel('Inspect').check()
+    await button('Preview changes').click()
+    await button('Cancel').click()
+    assert.deepEqual(calls.map(item => item.suffix), ['/admin', '/admin/access/preview'])
+    await save()
+    await dialog.getByText(/Changes saved/).waitFor()
+    assert.deepEqual(state.access.inspect, ['oidc:reader'])
+    assert.equal(calls.at(-1).match, '"' + '1'.repeat(64) + '"')
+    assert.equal(calls.at(-1).body.consent, true)
+    assert.equal(calls.at(-1).body.confirmation, receipt)
+    await button('Storage').click()
+    await button('Add location').click()
+    await field('Location ID').last().fill('incoming')
+    await field('Label').last().fill('Downloads')
+    await choose('Controller path').last().selectOption('/srv/downloads')
+    await button('Add view').last().click()
+    await choose('Consumer').selectOption(service.id)
+    await choose('Path').selectOption('/media/complete')
+    await save()
+    await dialog.getByText(/Changes saved/).waitFor()
+    assert.equal(calls.at(-1).match, '"' + '2'.repeat(64) + '"')
+    assert.deepEqual(state.storage.locations[1].views, [{ provider: 'external_api', key: service.id, revision: service.revision, service_key: 'radarr', path: '/media/complete' }])
+    await button('Diagnostics').click()
+    await choose('Source location').selectOption('incoming')
+    await choose('Destination location').selectOption('media')
+    assert.equal(await button('Run diagnostics').isDisabled(), true)
+    await field('I approve this controller-only check').check()
+    await button('Run diagnostics').click()
+    await dialog.getByText(/Same device: Yes · Same mount: Unknown/).waitFor()
+    assert.deepEqual(calls.at(-1).body, { source: 'incoming', destination: 'media', consent: true, allow_write: false })
+    assert.equal(calls.at(-1).match, '"' + '3'.repeat(64) + '"')
+    await field('Allow temporary writes and link tests').check()
+    assert.equal(await button('Run diagnostics').isDisabled(), true)
+    await field('I approve this controller-only check').check()
+    await button('Run diagnostics').click()
+    await dialog.getByText(/Same device: Yes/).waitFor()
+    assert.equal(calls.at(-1).body.allow_write, true)
+    await button('Storage').click()
+    await field('Label').last().fill('Updated')
+    await button('Preview changes').click()
+    await field('I approve this replacement').check()
+    failure = 412
+    await button('Save changes').click()
+    await dialog.getByText(/Settings or permissions changed/).waitFor()
+    assert.equal(state.storage.locations[1].label, 'Downloads')
+    await button('Reload connections').click()
+    failure = 403
+    await button('Administration').click()
+    await dialog.getByText(/local operator approval/).waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /private-error|oidc:reader|\/srv\/downloads/)
+    assert.doesNotMatch(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, setupWizard.snapshot()])), /oidc:reader|\/srv\/downloads|r{43}/)
+    assert.deepEqual(errors, [])
+  })
+}

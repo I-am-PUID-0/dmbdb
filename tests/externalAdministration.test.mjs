@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { once } from 'node:events'
+import test from 'node:test'
+import {
+  administration, administrationSupported, adminSnapshot, diagnosticResult, validateReplacement,
+} from '../services/externalAdministration.js'
+import { loadProxyHarness } from './support/proxyHarness.mjs'
+
+const row = { service_key: 'sonarr', id: '2'.repeat(32), revision: '3'.repeat(32) }
+const access = { version: 1, inspect: [], manage: ['local:operator'], mappings: [], activity: [] }
+const view = { provider: 'external_api', key: row.id, revision: row.revision, service_key: row.service_key, path: '/tv/inbox' }
+const storage = { version: 1, locations: [
+  { id: 'incoming', label: 'TV downloads', controller_path: '/srv/inbox', kind: 'downloads', views: [view] },
+  { id: 'library', label: 'Series', controller_path: '/srv/tv', kind: 'library', views: [] },
+] }
+const state = { version: 1, revision: 'a'.repeat(64), access, storage, roots: ['/srv/inbox', '/tv/inbox', '/srv/tv'],
+  protected_principals: ['local:operator'], allow_probes: true, allow_write_probes: false }
+const observation = { directory: 'verified', write: 'unknown', readback: 'unknown' }
+const result = { scope: 'controller_namespace', source: observation, destination: observation, same_mount: null, same_device: false, hardlink: 'unsupported', symlink: 'unknown', cleanup_complete: true }
+
+test('only a known administration protocol and complete reviewed policy are eligible', () => {
+  const caps = { external_connection_admin: true, external_connection_admin_protocol: 1 }
+  assert.equal(administrationSupported(caps), true)
+  for (const other of [undefined, {}, { ...caps, external_connection_admin_protocol: '1' }, { ...caps, external_connection_admin: 1 }]) {
+    assert.equal(administrationSupported(other), false)
+  }
+  assert.deepEqual(adminSnapshot(state).access, access)
+  for (const fields of [{ future_grant: ['local:someone'] }, { manage: ['local:*'] }, { inspect: [null] }, { inspect: ['oidc:α', 'oidc:α'] }]) {
+    assert.throws(() => adminSnapshot({ ...state, access: { ...access, ...fields } }))
+  }
+  for (const edit of [{ manage: [] }, { mappings: ['local:operator'] }, { inspect: ['local:' + 'x'.repeat(16400)] }]) {
+    assert.throws(() => validateReplacement(state, 'access', { ...access, ...edit }))
+  }
+})
+
+test('storage allows only reviewed roots and currently enrolled identities', () => {
+  assert.deepEqual(validateReplacement(state, 'storage', storage, [row]), storage)
+  for (const patch of [{ path: '/tv/other' }, { path: '/tv/../inbox' }, { revision: 'a'.repeat(32) }, { service_key: 'radarr' }, { password: 'not-permitted' }]) {
+    const other = structuredClone(storage)
+    Object.assign(other.locations[0].views[0], patch)
+    assert.throws(() => validateReplacement(state, 'storage', other, [row]))
+  }
+  assert.throws(() => validateReplacement(state, 'storage', storage, []))
+  assert.throws(() => validateReplacement(state, 'revision', storage, [row]))
+})
+
+test('save repeats only the normalized document, revision and consent; invalid reviews cannot write', async () => {
+  const calls = []
+  const confirmation = 'r'.repeat(43)
+  const proposed = { ...access, inspect: ['oidc:user'] }
+  const admin = administration(async (path, config) => {
+    calls.push({ path, ...config })
+    return path.endsWith('/preview') ? { document: proposed, confirmation } : { ...state, access: proposed }
+  })
+  const checked = await admin.preview(state, 'access', proposed, [row])
+  await assert.rejects(admin.apply(state, 'access', checked, [row], false))
+  await assert.rejects(admin.apply({ ...state, revision: 'x' }, 'access', checked, [row], true))
+  await assert.rejects(admin.preview(state, '../unsafe', proposed, [row]))
+  assert.equal(calls.length, 1)
+  assert.deepEqual((await admin.apply(state, 'access', checked, [row], true)).access, proposed)
+  assert.deepEqual(calls.map(call => call.path), ['/admin/access/preview', '/admin/access'])
+  for (const call of calls) assert.equal(call.headers['If-Match'], '"' + state.revision + '"')
+  assert.deepEqual(calls[1].body, { document: proposed, confirmation, consent: true })
+})
+
+test('controller-only checks require distinct IDs and independent opt-in for disposable writes', async () => {
+  const calls = []
+  const admin = administration(async (path, config) => { calls.push({ path, ...config }); return result })
+  for (const args of [[state, 'incoming', 'library', true, true], [state, 'incoming', 'library', false, false],
+    [{ ...state, allow_probes: false }, 'incoming', 'library', false, true],
+    [state, 'incoming', 'incoming', false, true], [state, '/srv/inbox', 'library', false, true]]) {
+    await assert.rejects(admin.diagnose(...args))
+  }
+  assert.equal(calls.length, 0)
+  const checked = await admin.diagnose(state, 'incoming', 'library', false, true)
+  assert.equal(checked.same_mount, null)
+  assert.deepEqual(calls[0].body, { source: 'incoming', destination: 'library', consent: true, allow_write: false })
+  for (const change of [{ scope: 'remote' }, { same_device: 'true' }, { source: {} }, { cleanup_complete: null }, { hardlink: '<markup>' }]) {
+    assert.throws(() => diagnosticResult({ ...result, ...change }))
+  }
+})
+
+test('administration traffic stays on DUMB even with an embedded referer and cookie', async t => {
+  async function listen(server) {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections() }))
+    return 'http://127.0.0.1:' + server.address().port
+  }
+  const calls = []
+  const apiUrl = await listen(http.createServer(async (req, res) => {
+    for await (const _ of req) { /* consume without recording private values */ }
+    calls.push([req.url, req.headers.cookie, req.headers['if-match']])
+    res.writeHead(204).end()
+  }))
+  const { handler, logs, errors } = await loadProxyHarness({ apiUrl })
+  const origin = await listen(http.createServer((req, res) => {
+    handler({ node: { req, res } }).catch(() => res.writeHead(500).end())
+  }))
+  for (const suffix of ['', '/access/preview', '/access', '/storage/preview', '/storage', '/diagnostics']) {
+    const path = '/process/external-connections/admin' + suffix
+    const revision = '"' + state.revision + '"'
+    const response = await fetch(origin + '/api' + path, {
+      method: suffix ? 'POST' : 'GET', body: suffix ? 'private-policy-fixture' : undefined,
+      headers: { cookie: 'dumb_ui_service=radarr', referer: origin + '/ui/radarr/', 'if-match': revision },
+    })
+    assert.equal(response.status, 204)
+    assert.deepEqual(calls.at(-1), [path, undefined, revision])
+    assert.match(response.headers.get('cache-control'), /no-store/)
+  }
+  assert.doesNotMatch(JSON.stringify([logs, errors]), /private-policy-fixture/)
+})
