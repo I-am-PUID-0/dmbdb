@@ -125,3 +125,70 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     assert.deepEqual(errors, [])
   })
 }
+
+test('an uncertain probe retains a generic warning across tabs, closing, reload and a lost response', { timeout: 90000 }, async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.addInitScript(value => {
+    window.__setupWizardInput = value
+    sessionStorage.setItem('dumb_access_token', 'fixture')
+  }, setup)
+  let checks = 0
+  await page.route('**/api/process/external-connections**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/diagnostics')) {
+      checks++
+      if (checks === 2) return route.fulfill({ status: 503, json: { detail: 'private-probe-fixture' } })
+      return route.fulfill({ json: { ...diagnostics, cleanup_complete: false } })
+    }
+    if (path.endsWith('/admin')) return route.fulfill({ json: {
+      revision: '4'.repeat(64), protected_principals: [principal], access: { version: 1, inspect: [], manage: [principal] },
+      roots: ['/private-one', '/private-two'], allow_probes: true, allow_write_probes: true,
+      storage: { version: 1, locations: ['one', 'two'].map(id => ({ id, label: id, kind: 'library', controller_path: '/private-' + id, views: [] })) },
+    } })
+    return route.fulfill({ json: { can_manage: true, services: [] } })
+  })
+  const dialog = page.locator('dialog[open]')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  async function open() {
+    await page.getByRole('button', { name: 'Connect an existing service', exact: true }).click()
+    await button('Administration').click()
+    await button('Diagnostics').click()
+  }
+  async function run() {
+    await dialog.getByRole('combobox', { name: 'Source location' }).selectOption('one')
+    await dialog.getByRole('combobox', { name: 'Destination location' }).selectOption('two')
+    await dialog.getByLabel('Allow temporary writes and link tests').check()
+    await dialog.getByLabel('I approve this controller-only check').check()
+    await button('Run diagnostics').click()
+  }
+  async function blocked() {
+    await dialog.getByText(/Temporary file cleanup is unconfirmed/).waitFor()
+    assert.equal(await button('Run diagnostics').count(), 0)
+    assert.equal(await button('Acknowledge cleanup').isDisabled(), true)
+  }
+  await page.goto(fixture.origin)
+  await open()
+  await run()
+  await blocked()
+  await button('Access').click()
+  await button('Diagnostics').click()
+  await blocked()
+  await button('Close').click()
+  await open()
+  await blocked()
+  await page.reload()
+  await open()
+  await blocked()
+  await dialog.getByLabel('I verified cleanup on the controller').check()
+  await button('Acknowledge cleanup').click()
+  assert.equal(await button('Run diagnostics').isDisabled(), true)
+  await run()
+  await dialog.getByText(/Check incomplete/).waitFor()
+  await button('Close').click()
+  await open()
+  await blocked()
+  assert.equal(checks, 2)
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])), /private-one|private-two|local:operator|private-probe-fixture/)
+})
