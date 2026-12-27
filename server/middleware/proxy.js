@@ -664,7 +664,7 @@ export default defineEventHandler(async (event) => {
 
   // Management sends credentials. Resolve the exact dashboard routes before
   // any embedded context and never let a stale service cookie select a target.
-  const externalPath = event.node.req.url?.match(/^\/api\/process\/external-connections(.*)$/)?.[1];
+  const externalPath = event.node.req.url?.split('?', 1)[0].replace(/\/$/, '').match(/^\/api\/process\/external-connections(.*)$/)?.[1];
   if (externalPath !== undefined && (
     /^(?:\/(?:preview|confirm))?$/.test(externalPath) ||
     /^\/admin(?:\/(?:diagnostics|(?:access|storage)(?:\/preview)?))?$/.test(externalPath) ||

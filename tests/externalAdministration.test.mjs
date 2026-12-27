@@ -139,3 +139,31 @@ test('a full 256 KiB storage document fits preview and apply, but an oversized d
   await assert.rejects(admin.preview(current, 'storage', document, []))
   assert.equal(sizes.length, 2)
 })
+
+test('management query and slash variants remain controller-owned before embedded context resolution', async () => {
+  const calls = []
+  const { handler, logs, errors } = await loadProxyHarness({
+    apiUrl: 'http://api.invalid',
+    proxy: options => (req, _res, done) => {
+      calls.push({ url: req.url, target: options.target, headers: { ...req.headers } })
+      done()
+    },
+    fetchImpl: async () => Response.json({ radarr: 'radarr' }),
+  })
+  const id = 'a'.repeat(32)
+  for (const route of ['', '/admin', '/admin/diagnostics', '/admin/access', '/admin/storage/preview', '/preview', '/confirm', '/' + id, '/' + id + '/activity', '/' + id + '/mappings/apply']) {
+    for (const tail of ['?x=1', '/', '/?x=1']) {
+      const url = '/api/process/external-connections' + route + tail
+      const headers = { host: 'example.test', cookie: 'dumb_ui_service=radarr', 'x-dumb-ui-service': 'radarr', authorization: 'Bearer example-session', referer: 'http://example.test/ui/radarr/' }
+      let cache
+      await handler({ node: { req: { url, method: 'POST', headers }, res: { setHeader(key, value) { if (key.toLowerCase() === 'cache-control') cache = value } } } })
+      assert.equal(calls.at(-1).target, 'http://api.invalid')
+      assert.equal(calls.at(-1).url, url)
+      assert.equal(calls.at(-1).headers.cookie, undefined)
+      assert.equal(calls.at(-1).headers['x-dumb-ui-service'], undefined)
+      assert.equal(calls.at(-1).headers.authorization, 'Bearer example-session')
+      assert.match(cache, /no-store/)
+    }
+  }
+  assert.doesNotMatch(JSON.stringify([logs, errors]), /example-session/)
+})
