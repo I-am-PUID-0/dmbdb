@@ -135,3 +135,14 @@ test('a mixed setup plan reports only a bounded count for unavailable entries', 
   assert.deepEqual(await preview(3), { connections: [row], unavailable: 3 })
   for (const value of ['1', false, -1, 1.5, null, Infinity]) await assert.rejects(preview(value))
 })
+
+test('metadata accepts literal at signs in proxy paths but never URL user information', () => {
+  const restore = url => definitions({ connections: [{ ...row, url }] }, families)
+  for (const url of ['https://media.example.org/@public', 'http://[::1]:8989/series/@family']) {
+    assert.equal(restore(url)[0].url, url)
+  }
+  for (const url of ['https://@example.test/public', 'https://name@example.test/@public',
+    'https://:pass@example.test/', 'https://example.test\\@other.test', 'https:///example.test']) {
+    assert.throws(() => restore(url))
+  }
+})

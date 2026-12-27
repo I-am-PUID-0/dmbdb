@@ -16,9 +16,14 @@ export function definitions(data, families) {
     check(item && knownFamily(item.service_key) && families.includes(item.service_key) &&
       typeof item.label === 'string' && item.label.trim() && Array.from(item.label).length <= 120 &&
       typeof item.url === 'string' && item.url.length <= 2048 && /^https?:\/\//i.test(item.url) &&
-      !/[\s\\?#@]/.test(item.url) && typeof item.allow_private === 'boolean' && typeof item.verify_tls === 'boolean' &&
+      !/[^\x21-\x7e]|[\\?#]/.test(item.url) && typeof item.allow_private === 'boolean' && typeof item.verify_tls === 'boolean' &&
       Object.keys(item).every(key => ['service_key', 'label', 'url', 'allow_private', 'verify_tls'].includes(key)))
-    check(URL.canParse(item.url))
+    // URL parsing drops empty userinfo, so check the original authority too.
+    // The registry permits literal @ in a reverse-proxy path.
+    const authority = item.url.split('/', 3)[2]
+    check(authority && !authority.includes('@') && URL.canParse(item.url))
+    const parsed = new URL(item.url)
+    check(!parsed.username && !parsed.password)
     return item
   })
 }
