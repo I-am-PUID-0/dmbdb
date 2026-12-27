@@ -40,6 +40,10 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
       if (path.endsWith('/preview')) return route.fulfill({ json: { ...body, ...receipt, expires_in: 120 } })
       if (path.endsWith('/apply')) {
         if (failure) return route.fulfill({ status: 503, json: { detail: 'private-agent-address' } })
+        if (body.action === 'probe') {
+          const observation = { directory: 'verified', write: 'verified', readback: 'verified' }
+          return route.fulfill({ json: { source: observation, destination: observation, same_device: true, same_mount: true, hardlink: 'verified', symlink: 'verified', cleanup_complete: false } })
+        }
         return route.fulfill({ json: { outcome: 'applied', adopted: true, compose: false, state: 'running', health: 'healthy' } })
       }
       return route.fulfill({ json: { lines: 50, errors: 1, warnings: 3, truncated: true } })
@@ -89,7 +93,90 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.doesNotMatch(await dialog.innerText(), /private-agent-address|State: running/)
     assert.equal(calls.filter(item => item.path.endsWith('/apply')).length, 2)
     assert.equal(calls.every(item => item.path.startsWith('/nodes')), true)
+    failure = false
+    await button('Close').click()
+    await page.getByRole('button', { name: 'Remote agents', exact: true }).click()
+    await dialog.getByText(/An earlier action may have run/).waitFor()
+    await dialog.getByLabel('I checked the affected target and any temporary files').check()
+    await button('Acknowledge inspection').click()
+    await select('worker')
+    await button('Review probe').click()
+    await dialog.getByLabel('I approve this action on the selected agent').check()
+    await button('Apply probe').click()
+    await dialog.getByText(/Cleanup incomplete/).waitFor()
+    await button('Back to agents').click()
+    await button('Read targets').click()
+    assert.equal(await button('Review probe').isDisabled(), true)
+    assert.equal(await button('Visibility').isEnabled(), true)
     assert.doesNotMatch(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage, setupWizard.snapshot()])), /a{64}|b{64}|private-agent-address/)
     assert.deepEqual(errors, [])
   })
 }
+
+test('same-document token changes discard open results and retain only a generic interrupted-action warning', { timeout: 90000 }, async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.addInitScript(() => {
+    window.__setupWizardInput = { capabilities: { remote_agents: true, remote_agents_protocol: 1 }, coreServices: [], coreCatalog: [] }
+    sessionStorage.setItem('dumb_access_token', 'fixture')
+    sessionStorage.setItem('dumb_refresh_token', 'refresh-fixture')
+  })
+  let serial = 0
+  await page.route('**/api/auth/refresh', route => route.fulfill({ json: { access_token: 'session-' + ++serial, refresh_token: 'refresh-fixture' } }))
+  let unblock
+  const paused = new Promise(resolve => { unblock = resolve })
+  t.after(() => unblock())
+  let writes = 0
+  await page.route('**/api/process/external-connections/nodes**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/nodes')) return route.fulfill({ json: { nodes: [{ id: 'worker', can_manage: true }] } })
+    if (path.endsWith('/worker')) return route.fulfill({ json: { version: 1, node: 'worker', arch: 'amd64',
+      targets: [{ id: 'private-video-target', kind: 'docker', actions: ['status', 'restart'] }] } })
+    if (path.endsWith('/preview')) return route.fulfill({ json: { target: 'private-video-target', action: 'restart', revision: 'a'.repeat(64), confirmation: 'b'.repeat(64), expires_in: 120 } })
+    const state = { state: 'running', health: 'healthy', adopted: true, compose: false }
+    if (path.endsWith('/apply')) {
+      writes++
+      await paused
+      await route.fulfill({ json: { ...state, outcome: 'applied' } }).catch(() => {})
+      return
+    }
+    return route.fulfill({ json: state })
+  })
+  const dialog = page.locator('dialog[open]')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  const open = () => page.getByRole('button', { name: 'Remote agents', exact: true }).click()
+  const targets = async () => {
+    await dialog.getByRole('combobox', { name: 'Agent node' }).selectOption('worker')
+    await button('Read targets').click()
+  }
+  await page.goto(fixture.origin)
+  await open()
+  await targets()
+  await button('Status').click()
+  await dialog.getByText('State: running · Health: healthy').waitFor()
+  await page.evaluate(() => setupWizard.refreshSession())
+  assert.equal(await dialog.count(), 0)
+  await open()
+  await targets()
+  await button('Review restart').click()
+  await dialog.getByLabel('I approve this action on the selected agent').check()
+  const applying = page.waitForRequest('**/nodes/worker/apply')
+  await button('Apply restart').click()
+  await applying
+  await page.evaluate(() => setupWizard.refreshSession())
+  assert.equal(await dialog.count(), 0)
+  unblock()
+  await page.reload()
+  await open()
+  await dialog.getByText(/An earlier action may have run/).waitFor()
+  assert.doesNotMatch(await dialog.innerText(), /private-video-target|Action applied/)
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage])), /private-video-target|worker|restart|a{64}|b{64}/)
+  await targets()
+  assert.equal(await button('Review restart').isDisabled(), true)
+  assert.equal(await button('Status').isEnabled(), true)
+  await dialog.getByLabel('I checked the affected target and any temporary files').check()
+  await button('Acknowledge inspection').click()
+  assert.equal(await button('Review restart').isEnabled(), true)
+  assert.equal(writes, 1)
+})

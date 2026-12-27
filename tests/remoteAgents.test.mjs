@@ -71,12 +71,13 @@ test('controller traffic for permitted agent routes cannot inherit an embedded s
   const calls = []
   const { handler, logs, errors } = await loadProxyHarness({
     apiUrl: 'http://api.invalid',
+    fetchImpl: async () => Response.json({ radarr: 'radarr' }),
     proxy: options => (req, _res, done) => {
       calls.push({ target: options.target, url: req.url, headers: { ...req.headers } })
       done()
     },
   })
-  for (const suffix of ['', '/worker', '/worker/read', '/worker/preview', '/worker/apply']) {
+  for (const suffix of ['', '/worker', '/worker/read', '/worker/preview', '/worker/apply', '?x=1', '/worker/', '/worker/read?x=1', '/worker/apply/?x=1']) {
     const url = '/api/process/external-connections/nodes' + suffix
     const req = {
       url, method: suffix.split('/').length > 2 ? 'POST' : 'GET',

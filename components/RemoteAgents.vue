@@ -1,3 +1,21 @@
+<script>
+// The tab can have only one unresolved mutation. Never save a peer, target,
+// account, receipt, result or action where another session could recover it.
+const pendingKey = 'dumb.agent-inspection.v1'
+let pendingInMemory = false
+function inspectionPending() {
+  try { return pendingInMemory || sessionStorage.getItem(pendingKey) === '1' }
+  catch { return pendingInMemory }
+}
+function markPending(value) {
+  pendingInMemory = value
+  try {
+    if (value) sessionStorage.setItem(pendingKey, '1')
+    else sessionStorage.removeItem(pendingKey)
+  } catch { /* Preserve the warning in memory when browser storage is disabled. */ }
+}
+</script>
+
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { authRepository } from '~/services/auth.js'
@@ -18,6 +36,18 @@ const consent = ref(false)
 const result = ref(null)
 const failure = ref('')
 const busy = ref('')
+const unresolved = ref(inspectionPending())
+const inspected = ref(false)
+function inspection(value) {
+  unresolved.value = value
+  inspected.value = false
+  markPending(value)
+}
+function acknowledge() {
+  if (!inspected.value || busy.value) return
+  inspection(false)
+  failure.value = ''
+}
 const labels = {
   adopt: 'Bind this exact container to the agent. Its application configuration stays separate.',
   start: 'Start the adopted container.', stop: 'Stop the adopted container. Current users may be interrupted.',
@@ -36,6 +66,7 @@ function discard() {
 }
 function close() {
   pending?.abort()
+  inspected.value = false
   session = pending = null
   selected.value = busy.value = failure.value = ''
   inventory.value = null
@@ -43,6 +74,7 @@ function close() {
   discard()
   dialog.value?.close()
   window.removeEventListener('storage', sessionChanged)
+  window.removeEventListener('dumb:session-change', sessionChanged)
   window.removeEventListener('pagehide', close)
 }
 function sessionChanged() {
@@ -61,6 +93,7 @@ async function run(task, work) {
     const token = auth.getAccessToken()
     if (task === 'list') session = token
     if (session !== token) return close()
+    if (task === 'apply') inspection(true)
     const apply = await work(externalConnections(token, controller.signal).agents)
     if (controller.signal.aborted) return
     if (session !== auth.getAccessToken()) return close()
@@ -73,6 +106,7 @@ async function run(task, work) {
       nodes.value = []
       selected.value = ''
     }
+    if (task === 'apply' && [401, 403, 409, 412, 422, 428].includes(error?.status)) inspection(false)
     failure.value = agentProblem(error?.status, task === 'apply')
   } finally {
     if (pending === controller) {
@@ -83,8 +117,10 @@ async function run(task, work) {
 }
 function open() {
   if (busy.value) return
+  unresolved.value = inspectionPending()
   if (!dialog.value.open) dialog.value.showModal()
   window.addEventListener('storage', sessionChanged)
+  window.addEventListener('dumb:session-change', sessionChanged)
   window.addEventListener('pagehide', close)
   discard()
   selected.value = ''
@@ -108,6 +144,7 @@ function inspect(target, action) {
   if (busy.value || !node.value || !inventory.value?.targets.includes(target)) return
   discard()
   const changing = changes[target.kind].includes(action)
+  if (changing && inspectionPending()) return
   run(changing ? 'preview' : 'read', async api => {
     const value = changing ? await api.preview(node.value, target, action) : await api.read(node.value, target, action)
     return () => {
@@ -123,7 +160,7 @@ function inspect(target, action) {
   })
 }
 function apply() {
-  if (busy.value || !consent.value || !current.value || !review.value) return
+  if (busy.value || !consent.value || !current.value || !review.value || inspectionPending()) return
   const { target, action } = current.value
   const receipt = review.value
   const approved = consent.value
@@ -133,6 +170,7 @@ function apply() {
     return () => {
       current.value = { target, action }
       result.value = value
+      inspection(value.cleanup_complete === false)
       inventory.value = null
     }
   })
@@ -187,6 +225,11 @@ function apply() {
         </template>
       </section>
       <template v-else>
+        <section v-if="unresolved && nodes.length" class="space-y-2 rounded-lg border border-amber-600 p-3">
+          <p role="alert">An earlier action may have run. Inspect the affected target on the host and check for temporary files. A healthy status does not prove the action completed.</p>
+          <label><input v-model="inspected" type="checkbox" /> I checked the affected target and any temporary files</label>
+          <button class="action" type="button" :disabled="!inspected" @click="acknowledge">Acknowledge inspection</button>
+        </section>
         <p v-if="failure" role="alert">{{ failure }}</p>
         <p v-else-if="!nodes.length">No permitted agents.</p>
         <template v-if="nodes.length">
@@ -203,7 +246,7 @@ function apply() {
             <h3>{{ target.id }} · {{ target.kind }}</h3>
             <p v-if="!target.actions.length">No actions permitted.</p>
             <div class="flex flex-wrap gap-2">
-              <button v-for="action in target.actions" :key="action" type="button" class="action" @click="inspect(target, action)">
+              <button v-for="action in target.actions" :key="action" type="button" class="action" :disabled="unresolved && changes[target.kind].includes(action)" @click="inspect(target, action)">
                 {{ changes[target.kind].includes(action) ? 'Review ' + action : actionNames[action] }}
               </button>
             </div>

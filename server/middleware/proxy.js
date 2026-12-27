@@ -664,7 +664,7 @@ export default defineEventHandler(async (event) => {
 
   // Keep peer management separate from embedded apps, even when an agent
   // and a service share a name. Host identity comes only from the controller.
-  if (/^\/api\/process\/external-connections\/nodes(?:\/[a-z][a-z0-9_-]{0,63}(?:\/(?:read|preview|apply))?)?$/.test(event.node.req.url)) {
+  if (/^\/api\/process\/external-connections\/nodes(?:\/[a-z][a-z0-9_-]{0,63}(?:\/(?:read|preview|apply))?)?\/?(?:\?|$)/.test(event.node.req.url)) {
     delete event.node.req.headers.cookie;
     delete event.node.req.headers['x-dumb-ui-service'];
     event.node.res.setHeader('Cache-Control', 'private, no-store');
