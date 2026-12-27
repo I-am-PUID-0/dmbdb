@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentNodes, agentResult, agentTargets, agentsSupported, remoteAgents } from '../services/remoteAgents.js'
+import { agentNodes, agentProblem, uncertainApply, agentResult, agentTargets, agentsSupported, remoteAgents } from '../services/remoteAgents.js'
 
 const node = { id: 'worker', can_manage: true }
 const target = { id: 'video', kind: 'docker', actions: ['status', 'metrics', 'adopt', 'restart'] }
@@ -93,4 +93,13 @@ test('controller traffic for permitted agent routes cannot inherit an embedded s
     assert.match(cache, /no-store/)
   }
   assert.doesNotMatch(JSON.stringify([logs, errors]), /example-session/)
+})
+
+test('only explicit pre-dispatch denials and conflicts clear the inspection warning', () => {
+  for (const status of [401, 403, 409, 412, 422, 428, 429, 500, 502, 503, 504, 0, undefined]) {
+    const uncertain = ![401, 403, 409].includes(status)
+    assert.equal(uncertainApply(status), uncertain)
+    assert.equal(agentProblem(status, true).includes('outcome is uncertain'), uncertain)
+    assert.doesNotMatch(agentProblem(status, false), /outcome is uncertain/)
+  }
 })

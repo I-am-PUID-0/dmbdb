@@ -39,7 +39,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
       } })
       if (path.endsWith('/preview')) return route.fulfill({ json: { ...body, ...receipt, expires_in: 120 } })
       if (path.endsWith('/apply')) {
-        if (failure) return route.fulfill({ status: 503, json: { detail: 'private-agent-address' } })
+        if (failure) return route.fulfill({ status: failure, json: { detail: 'private-agent-address' } })
         if (body.action === 'probe') {
           const observation = { directory: 'verified', write: 'verified', readback: 'verified' }
           return route.fulfill({ json: { source: observation, destination: observation, same_device: true, same_mount: true, hardlink: 'verified', symlink: 'verified', cleanup_complete: false } })
@@ -87,11 +87,19 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await dialog.getByText('State: running · Health: healthy').waitFor()
     assert.deepEqual(calls.at(-1), { path: '/nodes/worker/apply', method: 'POST', body: { ...receipt, target: 'video', action: 'restart', consent: true } })
     await button('Back to agents').click()
-    failure = true
+    for (const code of [422, 428]) {
+      failure = code
+      await change()
+      await dialog.getByText(/outcome is uncertain/).waitFor()
+      assert.equal(await button('Acknowledge inspection').count(), 1)
+      await dialog.getByLabel('I checked the affected target and any temporary files').check()
+      await button('Acknowledge inspection').click()
+    }
+    failure = 503
     await change()
     await dialog.getByText(/outcome is uncertain/).waitFor()
     assert.doesNotMatch(await dialog.innerText(), /private-agent-address|State: running/)
-    assert.equal(calls.filter(item => item.path.endsWith('/apply')).length, 2)
+    assert.equal(calls.filter(item => item.path.endsWith('/apply')).length, 4)
     assert.equal(calls.every(item => item.path.startsWith('/nodes')), true)
     failure = false
     await button('Close').click()

@@ -20,7 +20,7 @@ function markPending(value) {
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { authRepository } from '~/services/auth.js'
 import { externalConnections } from '~/services/externalConnections.js'
-import { actionNames, agentProblem, agentsSupported, changes } from '~/services/remoteAgents.js'
+import { actionNames, agentProblem, agentsSupported, changes, uncertainApply } from '~/services/remoteAgents.js'
 
 const props = defineProps({ capabilities: Object })
 const enabled = computed(() => agentsSupported(props.capabilities))
@@ -106,7 +106,7 @@ async function run(task, work) {
       nodes.value = []
       selected.value = ''
     }
-    if (task === 'apply' && [401, 403, 409, 412, 422, 428].includes(error?.status)) inspection(false)
+    if (task === 'apply') inspection(uncertainApply(error?.status))
     failure.value = agentProblem(error?.status, task === 'apply')
   } finally {
     if (pending === controller) {

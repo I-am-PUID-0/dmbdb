@@ -99,11 +99,15 @@ export function remoteAgents(request) {
   }
 }
 
+// Only known controller denials and pre-dispatch conflicts clear the marker.
+// An unexpected gateway response is not proof that the agent did nothing.
+export const uncertainApply = status => ![401, 403, 409].includes(status)
+
 export function agentProblem(status, applying) {
+  if (applying && uncertainApply(status)) return 'The outcome is uncertain. Inspect the target and any temporary files before another review. Do not repeat the action blindly.'
   if (status === 401) return 'Session expired. Sign in again to load agents.'
   if (status === 403) return 'Access denied. Check the local agent configuration and grants.'
   if (status === 409 || status === 412) return 'The target changed or this action is no longer supported. Reload agents and review again.'
-  if (applying) return 'The outcome is uncertain. Inspect the target and any temporary files before another review. Do not repeat the action blindly.'
   if (status === 502) return 'The selected agent is offline or could not be verified. Choose another node or check the peer configuration.'
   return 'The agent is unavailable or returned incompatible data. Check the peer and reload.'
 }
