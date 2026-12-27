@@ -1,4 +1,5 @@
 import { mappingOptions, mappingPreview, mappingResult, mappingSelection } from '../helper/externalMappings.js'
+import { remoteAgents } from './remoteAgents.js'
 
 const base = '/api/process/external-connections'
 const token = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
@@ -121,6 +122,7 @@ export function externalConnections(bearer, signal) {
       const result = await request('/' + id + '/activity', { headers: { 'If-Match': '"' + revision + '"' } })
       return activitySummary(result, service_key)
     },
+    agents: remoteAgents(request),
     async disconnect(row) {
       const { id, revision } = reference(row)
       await request('/' + id, {
