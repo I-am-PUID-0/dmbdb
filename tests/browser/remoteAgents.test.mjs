@@ -95,6 +95,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
       assert.equal(await button('Acknowledge inspection').count(), 1)
       await dialog.getByLabel('I checked the affected target and any temporary files').check()
       await button('Acknowledge inspection').click()
+      assert.equal(await dialog.getByText(/outcome is uncertain/).count(), 0)
     }
     failure = 503
     await change()
@@ -117,6 +118,8 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.equal(await button('Acknowledge inspection').isDisabled(), true)
     await dialog.getByLabel('I checked the affected target and any temporary files').check()
     await button('Acknowledge inspection').click()
+    assert.equal(await dialog.getByText(/agent is unavailable/).count(), 1)
+    assert.equal(await dialog.getByText('No permitted agents.').count(), 0)
     nodeList.push(...permitted)
     listStatus = 200
     await button('Reload agents').click()
@@ -139,7 +142,8 @@ test('same-document token changes discard open results and retain only a generic
   t.after(() => browser.close())
   const page = await browser.newPage()
   await page.addInitScript(() => {
-    window.__setupWizardInput = { capabilities: { remote_agents: true, remote_agents_protocol: 1 }, coreServices: [], coreCatalog: [] }
+    const capabilities = sessionStorage.getItem('fixture-offline') ? {} : { remote_agents: true, remote_agents_protocol: 1 }
+    window.__setupWizardInput = { capabilities, coreServices: [], coreCatalog: [] }
     sessionStorage.setItem('dumb_access_token', 'fixture')
     sessionStorage.setItem('dumb_refresh_token', 'refresh-fixture')
   })
@@ -188,6 +192,12 @@ test('same-document token changes discard open results and retain only a generic
   await page.evaluate(() => setupWizard.refreshSession())
   assert.equal(await dialog.count(), 0)
   unblock()
+  await page.evaluate(() => sessionStorage.setItem('fixture-offline', '1'))
+  await page.reload()
+  await page.getByText(/An earlier action may have run/).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Remote agents', exact: true }).count(), 0)
+  assert.doesNotMatch(await page.locator('body').innerText(), /private-video-target|Action applied/)
+  await page.evaluate(() => sessionStorage.removeItem('fixture-offline'))
   await page.reload()
   await open()
   await dialog.getByText(/An earlier action may have run/).waitFor()
@@ -200,4 +210,33 @@ test('same-document token changes discard open results and retain only a generic
   await button('Acknowledge inspection').click()
   assert.equal(await button('Review restart').isEnabled(), true)
   assert.equal(writes, 1)
+})
+
+test('acknowledgement cannot turn a failed inventory into a successful empty inventory', { timeout: 60000 }, async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.addInitScript(() => {
+    window.__setupWizardInput = { capabilities: { remote_agents: true, remote_agents_protocol: 1 }, coreServices: [], coreCatalog: [] }
+    sessionStorage.setItem('dumb_access_token', 'fixture')
+    sessionStorage.setItem('dumb.agent-inspection.v1', '1')
+  })
+  let status
+  await page.route('**/api/process/external-connections/nodes', route => route.fulfill({ status, json: { nodes: [] } }))
+  const dialog = page.locator('dialog[open]')
+  for (const [code, expected] of [[403, /Access denied/], [503, /agent is unavailable/], [200, /No permitted agents/]]) {
+    status = code
+    await page.goto(fixture.origin)
+    await page.getByRole('button', { name: 'Remote agents', exact: true }).click()
+    await dialog.getByText(expected).waitFor()
+    await dialog.getByLabel('I checked the affected target and any temporary files').check()
+    await dialog.getByRole('button', { name: 'Acknowledge inspection' }).click()
+    assert.equal(await dialog.getByText(/An earlier action may have run/).count(), 0)
+    assert.equal(await dialog.getByText(expected).count(), 1)
+    assert.equal(await dialog.getByText('No permitted agents.').count(), code === 200 ? 1 : 0)
+    status = 200
+    await dialog.getByRole('button', { name: 'Reload agents' }).click()
+    await dialog.getByText('No permitted agents.').waitFor()
+    assert.equal(await dialog.getByRole('alert').count(), 0)
+  }
 })

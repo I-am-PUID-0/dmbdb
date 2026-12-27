@@ -17,6 +17,8 @@ const current = ref(null)
 const review = ref(null)
 const consent = ref(false)
 const result = ref(null)
+const inspectionNotice = 'An earlier action may have run. Inspect the affected target on the host and check for temporary files. A healthy status does not prove the action completed.'
+const uncertainFailure = ref('')
 const failure = ref('')
 const busy = ref('')
 const unresolved = ref(agentInspection.read())
@@ -29,7 +31,7 @@ function inspection(value) {
 function acknowledge() {
   if (!inspected.value || busy.value) return
   inspection(false)
-  failure.value = ''
+  uncertainFailure.value = ''
 }
 const labels = {
   adopt: 'Bind this exact container to the agent. Its application configuration stays separate.',
@@ -51,7 +53,7 @@ function close() {
   pending?.abort()
   inspected.value = false
   session = pending = null
-  selected.value = busy.value = failure.value = ''
+  selected.value = busy.value = failure.value = uncertainFailure.value = ''
   inventory.value = null
   nodes.value = []
   discard()
@@ -71,7 +73,7 @@ async function run(task, work) {
   const controller = new AbortController()
   pending = controller
   busy.value = task
-  failure.value = ''
+  failure.value = uncertainFailure.value = ''
   try {
     const token = auth.getAccessToken()
     if (task === 'list') session = token
@@ -90,7 +92,9 @@ async function run(task, work) {
       selected.value = ''
     }
     if (task === 'apply') inspection(uncertainApply(error?.status))
-    failure.value = agentProblem(error?.status, task === 'apply')
+    const message = agentProblem(error?.status, task === 'apply')
+    if (task === 'apply' && unresolved.value) uncertainFailure.value = message
+    else failure.value = message
   } finally {
     if (pending === controller) {
       pending = null
@@ -161,7 +165,10 @@ function apply() {
 </script>
 
 <template>
-  <div v-if="enabled" class="agents">
+  <p v-if="!enabled && unresolved" class="agents rounded-lg border border-amber-600 p-3" role="alert">
+    {{ inspectionNotice }} Remote agent controls are unavailable. Return here to acknowledge inspection when access is restored.
+  </p>
+  <div v-else-if="enabled" class="agents">
     <button class="action" type="button" aria-haspopup="dialog" @click="open">Remote agents</button>
     <p class="mt-1">Check approved targets or review a host-defined action. No automatic polling.</p>
     <dialog ref="dialog" aria-label="Remote agents" @cancel.prevent="busy !== 'apply' && close()">
@@ -209,11 +216,11 @@ function apply() {
       </section>
       <template v-else>
         <section v-if="unresolved" class="space-y-2 rounded-lg border border-amber-600 p-3">
-          <p role="alert">An earlier action may have run. Inspect the affected target on the host and check for temporary files. A healthy status does not prove the action completed.</p>
+          <p role="alert">{{ inspectionNotice }}</p>
           <label><input v-model="inspected" type="checkbox" /> I checked the affected target and any temporary files</label>
           <button class="action" type="button" :disabled="!inspected" @click="acknowledge">Acknowledge inspection</button>
         </section>
-        <p v-if="failure" role="alert">{{ failure }}</p>
+        <p v-if="failure || uncertainFailure" role="alert">{{ failure || uncertainFailure }}</p>
         <p v-else-if="!nodes.length">No permitted agents.</p>
         <template v-if="nodes.length">
           <label>Agent node<select v-model="selected" @change="inventory = null; failure = ''">
