@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { parse } from 'vue/compiler-sfc'
+import { chromium, firefox } from 'playwright'
+import { createDashboardUpdatesFixture, createPackagedDashboard } from '../support/dashboardUpdatesFixture.mjs'
+
+let fixture
+before(async () => {
+  const source = await readFile(new URL('../../components/ExternalArrStatus.vue', import.meta.url), 'utf8')
+  const css = parse(source).descriptor.styles.map(style => style.content).join('\n')
+  fixture = await createDashboardUpdatesFixture({ css })
+})
+after(async () => { await fixture?.close() })
+
+// Enrollment, activity and management exist on the pre-monitoring backend.
+// None is an indication that this user can read a status snapshot.
+const existing = {
+  external_connections: true, external_connections_protocol: 1,
+  external_connection_activity: true, external_connection_activity_protocol: 1,
+  external_connection_mappings: true, external_connection_mappings_protocol: 1,
+  external_connection_admin: true, external_connection_admin_protocol: 1,
+}
+const checked_at = new Date().toISOString()
+const row = {
+  id: 'a'.repeat(32), revision: 'b'.repeat(32), label: 'Movies', service_key: 'radarr', external: true,
+  status: 'connected', version: '5.0.0', checked_at, freshness: 'fresh',
+  health: { status: 'unknown', checked_at: null, counts: null, truncated: false }, capabilities: { disconnect: false },
+}
+const sameLabel = {
+  ...row, id: 'a'.repeat(8) + 'c'.repeat(24), freshness: 'stale', status: 'unauthorized', version: null,
+}
+const series = {
+  ...row, id: 'd'.repeat(32), label: 'Series', service_key: 'sonarr',
+  health: { status: 'issues', checked_at, counts: { errors: 59, warnings: 40, notices: 1, other: 0 }, truncated: true },
+  capabilities: { disconnect: true },
+}
+const marker = 'private-remote-example'
+const statusPanel = page => page.getByRole('region', { name: 'External services' })
+const refresh = page => statusPanel(page).getByRole('button', { name: 'Refresh external status' }).click()
+const waitForDashboard = page => page.getByRole('heading', { name: /services · 2/i }).waitFor()
+
+async function dashboard(t, engine, { capability = true, enabled = true, minimal = false, mode = 'local' } = {}) {
+  const browser = await engine.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  page.setDefaultTimeout(10_000)
+  await page.context().addCookies([{ name: 'gateway', value: 'example-gateway', url: fixture.origin }])
+  const errors = []
+  const messages = []
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', message => messages.push(message.text()))
+  await page.addInitScript(input => {
+    window.dashboardAuth = { isAuthEnabled: input.enabled, authMode: input.mode }
+    window.dashboardCapabilities = input.capabilities
+    window.dashboardProcessesLoaded = true
+    localStorage.setItem('dumb.minimalMode', String(input.minimal))
+  }, { enabled, minimal, mode, capabilities: capability === null ? existing : { ...existing, external_arr_status: capability } })
+  const state = { calls: [], errors, messages, status: 200, services: [row, sameLabel, series] }
+  await page.route('**/api/process/external-arr-services**', async route => {
+    const request = route.request()
+    const { status, services, hold } = state
+    const json = { services, detail: marker }
+    state.calls.push({ method: request.method(), headers: await request.allHeaders() })
+    if (hold) await hold
+    await route.fulfill({ status, json })
+  })
+  await page.goto(fixture.origin)
+  await page.waitForFunction(() => window.dashboardProtectionFixture?.ready)
+  return { page, state }
+}
+
+for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
+  test(name + ': external status never changes local inventory or exposes service controls and private failures', async t => {
+    const { page, state } = await dashboard(t, engine, { mode: 'oidc' })
+    await waitForDashboard(page)
+    const panel = statusPanel(page)
+    await panel.getByText('Remote access denied').waitFor()
+    assert.equal(await panel.getByRole('listitem').count(), 3)
+    assert.equal(await panel.getByRole('button').count(), 1)
+    assert.equal(await panel.getByRole('link').count(), 0)
+    assert.equal(await page.locator('[data-service-name]').count(), 2)
+    assert.match(await panel.innerText(), /aaaaaaaaa/)
+    assert.match(await panel.innerText(), /aaaaaaaac/)
+    assert.match(await panel.innerText(), /Radarr · v5\.0\.0/)
+    assert.match(await panel.innerText(), /Health unknown/)
+    assert.match(await panel.innerText(), /59 errors · 40 warnings · 1 notices · 0 other \(partial counts\)/)
+    assert.equal(state.calls.length, 1)
+    assert.equal(state.calls[0].headers.authorization, 'Bearer first-token')
+    assert.match(state.calls[0].headers.cookie, /gateway=example-gateway/)
+    state.services = [{ ...series, label: 'W'.repeat(120),
+      health: { ...series.health, checked_at: checked_at.replace('Z', '+00:00') },
+    }, row, sameLabel]
+    await refresh(page)
+    await panel.getByText('W'.repeat(120)).waitFor()
+    assert.equal(await panel.locator('time').count(), 3)
+    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+    state.status = 503
+    await refresh(page)
+    await panel.getByText(/Showing stale observations/).waitFor()
+    assert.equal(await panel.getByRole('listitem').count(), 3)
+    await panel.getByText('Last known: Connected').first().waitFor()
+    await panel.getByText('Last known: Issues reported').waitFor()
+    state.status = 403
+    await refresh(page)
+    await panel.getByText(/do not have permission/).waitFor()
+    assert.equal(await panel.getByRole('listitem').count(), 0)
+    state.status = 503
+    await refresh(page)
+    await panel.getByText(/temporarily unavailable/).waitFor()
+    state.services = []
+    state.status = 200
+    await refresh(page)
+    await panel.getByText(/No external Radarr/).waitFor()
+    state.status = 404
+    await refresh(page)
+    await panel.getByText(/does not support external status/).waitFor()
+    assert.equal(state.calls.every(call => call.method === 'GET'), true)
+    assert.equal(await page.locator('[data-service-name]').count(), 2)
+    const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))
+    assert.doesNotMatch(storage, /Movies|Series|first-token/)
+    assert.doesNotMatch(JSON.stringify([storage, state.messages, await page.locator('body').innerText()]), new RegExp(marker))
+    assert.deepEqual(state.errors, [])
+  })
+}
+
+test('a replacement session cannot inherit a late snapshot, and sign-out discards rows and polling', async t => {
+  const { page, state } = await dashboard(t, chromium)
+  const panel = statusPanel(page)
+  await panel.getByText('Remote access denied').waitFor()
+  let release
+  state.hold = new Promise(resolve => { release = resolve })
+  state.services = [{ ...row, label: 'Obsolete' }]
+  const started = page.waitForRequest('**/api/process/external-arr-services')
+  await refresh(page)
+  await started
+  state.hold = null
+  state.services = [{ ...row, label: 'Replacement' }]
+  await page.evaluate(() => dashboardProtectionFixture.setAuth())
+  await panel.getByText('Replacement').waitFor()
+  assert.equal(state.calls.at(-1).headers.authorization, 'Bearer second-token')
+  release()
+  await page.evaluate(() => dashboardProtectionFixture.clearSession())
+  await panel.getByText(/session has changed/).waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 0)
+  assert.doesNotMatch(await panel.innerText(), /Obsolete|Replacement|Movies/)
+  assert.deepEqual(state.errors, [])
+})
+
+test('unsupported, unauthenticated and minimal dashboards make no extra status requests', async t => {
+  for (const options of [{ capability: null }, { capability: 'true' }, { enabled: false }, { minimal: true }]) {
+    const { page, state } = await dashboard(t, chromium, options)
+    if (options.minimal) await page.getByRole('heading', { name: 'Enabled services' }).waitFor()
+    else await waitForDashboard(page)
+    assert.equal(await statusPanel(page).count(), 0)
+    assert.equal(state.calls.length, 0)
+    assert.deepEqual(state.errors, [])
+    await page.close()
+  }
+})
+
+test('empty local inventory still shows external rows; minimal mode cancels polling and 401 clears them', async t => {
+  const { page, state } = await dashboard(t, chromium)
+  const panel = statusPanel(page)
+  await panel.getByText('Remote access denied').waitFor()
+  await page.evaluate(async () => {
+    await dashboardProtectionFixture.removeTarget('Provider A')
+    await dashboardProtectionFixture.removeTarget('Provider B')
+  })
+  await page.getByRole('heading', { name: 'No local services are enabled yet' }).waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 3)
+  await page.clock.install()
+  const toggleMinimal = enabled => page.evaluate(value => {
+    const key = 'dumb.minimalMode'
+    const oldValue = localStorage.getItem(key)
+    localStorage.setItem(key, value)
+    window.dispatchEvent(new StorageEvent('storage', { storageArea: localStorage, key, oldValue, newValue: value }))
+  }, String(enabled))
+  await toggleMinimal(true)
+  await panel.waitFor({ state: 'detached' })
+  await page.clock.fastForward(65_000)
+  assert.equal(state.calls.length, 1)
+  await toggleMinimal(false)
+  await panel.getByText('Remote access denied').waitFor()
+  state.status = 401
+  await page.clock.fastForward(31_000)
+  await panel.getByText(/session has changed/).waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 0)
+  await page.clock.fastForward(65_000)
+  assert.equal(state.calls.length, 3)
+  assert.deepEqual(state.errors, [])
+})
+
+test('packaged dashboard and Nitro keep the status read on DUMB and fail closed on session or permission loss',
+  { skip: process.env.DUMB_TEST_BUILT !== '1', timeout: 90_000 }, async t => {
+    const state = { capabilities: existing, calls: [], response: { services: [row, sameLabel, series], detail: marker }, status: 200 }
+    const origin = await createPackagedDashboard(t, state)
+    const browser = await chromium.launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+    page.setDefaultTimeout(15_000)
+    await page.context().addCookies([{ name: 'gateway', value: 'example-cookie', url: origin }])
+    await page.addInitScript(() => {
+      localStorage.setItem('dumb_access_token', 'fixture-dashboard')
+      localStorage.setItem('dumb_remember_me', 'true')
+    })
+    await page.route('**/*', route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.fulfill({ status: 200, json: [] }))
+    await page.goto(origin)
+    await page.locator('[data-service-name="Movies"]').waitFor()
+    const panel = statusPanel(page)
+    assert.equal(await panel.count(), 0)
+    assert.equal(state.calls.length, 0)
+
+    state.capabilities = { ...existing, external_arr_status: true }
+    const read = page.waitForResponse('**/api/process/external-arr-services')
+    await page.reload()
+    const response = await read
+    assert.match(response.headers()['cache-control'], /private, no-store/)
+    assert.doesNotMatch(await response.text(), new RegExp(marker))
+    await panel.getByText('Remote access denied').waitFor()
+    assert.equal(await page.locator('[data-service-name="Movies"]').count(), 1)
+    assert.equal(await panel.getByRole('listitem').count(), 3)
+    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+    state.status = 503
+    await refresh(page)
+    await panel.getByText(/Showing stale observations/).waitFor()
+    state.status = 403
+    await refresh(page)
+    await panel.getByText(/do not have permission/).waitFor()
+    assert.equal(await panel.getByRole('listitem').count(), 0)
+    state.status = 200
+    await refresh(page)
+    await panel.getByText('Remote access denied').waitFor()
+    state.status = 401
+    await refresh(page)
+    await panel.getByText(/session has changed/).waitFor()
+    assert.equal(await panel.getByRole('listitem').count(), 0)
+    assert.ok(state.calls.length >= 5)
+    for (const call of state.calls) {
+      assert.equal(call.method, 'GET')
+      assert.equal(call.url, '/process/external-arr-services')
+      assert.equal(call.headers.authorization, 'Bearer fixture-dashboard')
+      assert.equal(call.headers.cookie, undefined)
+    }
+  })
