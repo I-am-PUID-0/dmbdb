@@ -394,6 +394,7 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
       await interrupt(suffix, () => button(page, action).click())
       await page.reload()
       await reopen()
+      await warning.waitFor({ state: 'visible' })
       assert.equal(await warning.count(), 1, suffix)
       const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))
       for (const privateValue of [key, url, confirmation, service.id, service.label, '/private-inbox', '/private-location']) {
@@ -401,6 +402,7 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
       }
       await button(page, 'Close').click()
       await reopen()
+      await warning.waitFor({ state: 'visible' })
       assert.equal(await warning.count(), 1, 'opening again must not clear the warning')
       await button(page, 'Acknowledge connection check').click()
       assert.equal(await warning.count(), 0)
