@@ -2,6 +2,8 @@
 // its opaque revision. Never persist a path, label, account or probe result.
 const cleanupKey = 'dumb.external.probe-cleanup-pending.v1'
 let pending = null
+let observed = null
+const unreadable = Object.freeze({ unreadable: true })
 
 function validPosition(value) {
   return Number.isInteger(value) && value >= 0 && value < 64
@@ -10,7 +12,8 @@ function validPosition(value) {
 export function pendingCleanup() {
   if (pending) return pending
   let raw
-  try { raw = sessionStorage.getItem(cleanupKey) } catch { return null }
+  try { raw = sessionStorage.getItem(cleanupKey) } catch { return unreadable }
+  observed = raw
   if (raw === null) return null
   try {
     const value = JSON.parse(raw)
@@ -34,18 +37,29 @@ export function reserveCleanup(state, source, destination) {
   try {
     if (sessionStorage.getItem(cleanupKey) !== null) return null
     sessionStorage.setItem(cleanupKey, encoded)
-    if (sessionStorage.getItem(cleanupKey) !== encoded) return null
   } catch { return null }
-  pending = marker
-  return marker
+
+  // Only this path owns a completed write to a previously empty slot.
+  // A failed pre-check or set must never remove a pre-existing reference.
+  try {
+    if (sessionStorage.getItem(cleanupKey) === encoded) {
+      observed = encoded
+      pending = marker
+      return marker
+    }
+  } catch { /* Fall through to the same rollback as a mismatched readback. */ }
+  try { sessionStorage.removeItem(cleanupKey) } catch { /* Re-read before enabling further work. */ }
+  return null
 }
 
 export function clearCleanup() {
   try {
-    sessionStorage.removeItem(cleanupKey)
+    const current = sessionStorage.getItem(cleanupKey)
+    if (current !== null && current !== observed) return false
+    if (current !== null) sessionStorage.removeItem(cleanupKey)
     if (sessionStorage.getItem(cleanupKey) !== null) return false
   } catch { return false }
-  pending = null
+  observed = pending = null
   return true
 }
 

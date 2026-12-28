@@ -17,10 +17,23 @@ const message = ref('')
 const invalid = ref('')
 const cleanup = ref(pendingCleanup())
 const pair = computed(() => originalLocations(state.value, cleanup.value))
-const blockedStorage = () => tab.value === 'storage' && (cleanup.value || pendingCleanup())
+function cleanupBlocked() {
+  if (!cleanup.value) cleanup.value = pendingCleanup()
+  return Boolean(cleanup.value)
+}
+function blockedStorage() {
+  if (tab.value !== 'storage' || !cleanupBlocked()) return false
+  cancel()
+  return true
+}
+function recheckStorage() {
+  cleanup.value = pendingCleanup()
+  checkedCleanup.value = approval.value = write.value = false
+  invalid.value = ''
+}
 const checkedCleanup = ref(false)
 function acknowledge() {
-  if (!checkedCleanup.value || props.busy) return
+  if (!checkedCleanup.value || props.busy || cleanup.value?.unreadable) return
   if (!clearCleanup()) {
     invalid.value = 'Could not clear the cleanup marker. Restore storage for this tab and acknowledge again.'
     return
@@ -120,7 +133,7 @@ function save() {
   })
 }
 function diagnose() {
-  if (props.busy || !approval.value || cleanup.value || pendingCleanup()) return
+  if (props.busy || !approval.value || cleanupBlocked()) return
   result.value = null
   invalid.value = ''
   props.run('adminCheck', async api => {
@@ -130,7 +143,10 @@ function diagnose() {
     const marker = active ? reserveCleanup(state.value, source.value, destination.value) : null
     if (active && !marker) return () => {
       approval.value = write.value = false
-      invalid.value = 'No write probe was sent. Enable storage for this tab or run a read-only check.'
+      cleanup.value = pendingCleanup()
+      invalid.value = cleanup.value
+        ? 'No write probe was sent. Check the recovery reference before continuing.'
+        : 'No write probe was sent. Enable storage for this tab or run a read-only check.'
     }
     let outcome
     try {
@@ -157,7 +173,11 @@ const answer = value => value === null ? 'Unknown' : value ? 'Yes' : 'No'
       <div v-if="!review" class="flex flex-wrap gap-2">
         <button v-for="(name, key) in sections" :key="key" type="button" class="action" :class="{ primary: tab === key }" :aria-pressed="tab === key" :disabled="!!dirty || (key === 'storage' && !!cleanup)" @click="select(key)">{{ name }}</button>
       </div>
-      <p v-if="cleanup && tab !== 'diagnostics'" role="alert">Storage edits and new checks are paused. Review cleanup in Diagnostics.</p>
+      <div v-if="cleanup?.unreadable" class="card space-y-2">
+        <p role="alert">Cannot read this tab’s cleanup marker. Storage edits and checks are paused. Restore access to tab storage and recheck before continuing.</p>
+        <button type="button" class="action" @click="recheckStorage">Recheck tab storage</button>
+      </div>
+      <p v-else-if="cleanup && tab !== 'diagnostics'" role="alert">Storage edits and new checks are paused. Review cleanup in Diagnostics.</p>
       <p v-if="message" role="status">{{ message }}</p>
       <p v-if="invalid" role="alert">{{ invalid }}</p>
       <template v-if="review">
@@ -178,7 +198,7 @@ const answer = value => value === null ? 'Unknown' : value ? 'Yes' : 'No'
       </template>
       <template v-else-if="tab === 'diagnostics'">
         <p>Only checks the controller’s view using the approved probe identity. Results do not prove remote access or a successful import.</p>
-        <div v-if="cleanup" class="card space-y-2">
+        <div v-if="cleanup && !cleanup.unreadable" class="card space-y-2">
           <p role="alert">Temporary file cleanup is unconfirmed. Inspect both controller locations and remove any leftover probe files before another check.</p>
           <template v-if="cleanup.revision">
             <p>Configuration revision: <code class="break-all">{{ cleanup.revision }}</code></p>
@@ -236,7 +256,7 @@ const answer = value => value === null ? 'Unknown' : value ? 'Yes' : 'No'
         <ExternalStorageEditor v-else :document="draft" :services="services" :roots="state.roots" />
         <div class="flex flex-wrap gap-2">
           <button v-if="dirty" class="action" type="button" @click="select(tab)">Discard edits</button>
-          <button type="submit" class="action primary" :disabled="!dirty">Preview changes</button>
+          <button type="submit" class="action primary" :disabled="!dirty || (tab === 'storage' && !!cleanup)">Preview changes</button>
         </div>
       </form>
       <button v-if="!review && !dirty" class="action" type="button" @click="emit('back')">Back to connections</button>

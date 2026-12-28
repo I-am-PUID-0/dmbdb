@@ -219,13 +219,24 @@ test('disabled or non-persistent tab storage prevents write probes before dispat
   await page.addInitScript(value => {
     window.__setupWizardInput = value
     sessionStorage.setItem('dumb_access_token', 'fixture')
+    const get = Storage.prototype.getItem
     const set = Storage.prototype.setItem
+    let readback = false
     Storage.prototype.setItem = function (key, value) {
       if (this === sessionStorage && key.startsWith('dumb.external.probe')) {
         if (location.hash === '#silent') return
-        throw new DOMException('Storage unavailable', 'QuotaExceededError')
+        if (!location.hash) throw new DOMException('Storage unavailable', 'QuotaExceededError')
+        readback = true
       }
       return set.call(this, key, value)
+    }
+    Storage.prototype.getItem = function (key) {
+      if (this === sessionStorage && key.startsWith('dumb.external.probe') && readback) {
+        readback = false
+        if (location.hash === '#mismatch') return 'mismatched readback'
+        throw new DOMException('Readback unavailable', 'SecurityError')
+      }
+      return get.call(this, key)
     }
   }, setup)
   const calls = []
@@ -245,9 +256,9 @@ test('disabled or non-persistent tab storage prevents write probes before dispat
   const dialog = page.locator('dialog[open]')
   const button = name => dialog.getByRole('button', { name, exact: true })
   await page.goto(fixture.origin)
-  for (const mode of ['throw', 'silent']) {
-    if (mode === 'silent') {
-      await page.evaluate(() => { location.hash = 'silent' })
+  for (const mode of ['throw', 'silent', 'mismatch', 'failed-readback']) {
+    if (mode !== 'throw') {
+      await page.evaluate(next => { location.hash = next }, mode)
       await page.reload()
     }
     await page.getByRole('button', { name: 'Connect an existing service', exact: true }).click()
@@ -260,6 +271,8 @@ test('disabled or non-persistent tab storage prevents write probes before dispat
     await button('Run diagnostics').click()
     await dialog.getByText(/No write probe was sent|Controller results/).waitFor()
     assert.deepEqual(calls, [])
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('dumb.external.probe-cleanup-pending.v1')), null)
+    assert.equal(await button('Storage').isEnabled(), true)
     assert.equal(await dialog.getByLabel('I approve this controller-only check').isChecked(), false)
   }
   await dialog.getByLabel('Allow temporary writes and link tests').uncheck()
@@ -267,4 +280,67 @@ test('disabled or non-persistent tab storage prevents write probes before dispat
   await button('Run diagnostics').click()
   await dialog.getByText('Controller results').waitFor()
   assert.deepEqual(calls.map(item => item.allow_write), [false])
+})
+
+test('unreadable cleanup state blocks storage edits until the original marker is recovered and acknowledged', { timeout: 60000 }, async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const original = JSON.stringify({ revision: '9'.repeat(64), source: 0, destination: 1 })
+  await page.addInitScript(({ setup, original }) => {
+    window.__setupWizardInput = setup
+    sessionStorage.setItem('dumb_access_token', 'fixture')
+    const key = 'dumb.external.probe-cleanup-pending.v1'
+    sessionStorage.setItem(key, original)
+    const get = Storage.prototype.getItem
+    const remove = Storage.prototype.removeItem
+    window.markerMode = 'unreadable'
+    Storage.prototype.getItem = function (name) {
+      if (name === key && window.markerMode === 'unreadable') throw new Error('Storage unavailable')
+      return get.call(this, name)
+    }
+    Storage.prototype.removeItem = function (name) {
+      if (name === key && window.markerMode === 'keep') return
+      return remove.call(this, name)
+    }
+  }, { setup, original })
+  const writes = []
+  await page.route('**/api/process/external-connections**', async route => {
+    if (route.request().method() !== 'GET') writes.push(route.request().method())
+    if (route.request().url().endsWith('/admin')) return route.fulfill({ json: {
+      revision: '9'.repeat(64), protected_principals: [principal], access: { version: 1, inspect: [], manage: [principal] },
+      roots: ['/areas/a', '/areas/b'], allow_probes: true, allow_write_probes: true,
+      storage: { version: 1, locations: ['a', 'b'].map(id => ({ id, label: id, kind: 'library', controller_path: '/areas/' + id, views: [] })) },
+    } })
+    return route.fulfill({ json: { can_manage: true, services: [] } })
+  })
+  const dialog = page.locator('dialog[open]')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  await page.goto(fixture.origin)
+  await page.getByRole('button', { name: 'Connect an existing service', exact: true }).click()
+  await button('Administration').click()
+  await dialog.getByText(/Cannot read this tab/).waitFor()
+  assert.equal(await button('Storage').isDisabled(), true)
+  await button('Diagnostics').click()
+  assert.equal(await button('Acknowledge cleanup').count(), 0)
+  assert.equal(await button('Run diagnostics').count(), 0)
+  await button('Recheck tab storage').click()
+  assert.equal(await button('Storage').isDisabled(), true)
+  await page.evaluate(() => { window.markerMode = 'keep' })
+  await button('Recheck tab storage').click()
+  await dialog.getByText(/Original source: location 1/).waitFor()
+  await dialog.getByLabel('I verified cleanup on the controller').check()
+  await button('Acknowledge cleanup').click()
+  await dialog.getByText(/Could not clear the cleanup marker/).waitFor()
+  assert.equal(await button('Storage').isDisabled(), true)
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('dumb.external.probe-cleanup-pending.v1')), original)
+  await page.evaluate(() => { window.markerMode = 'ok' })
+  await button('Acknowledge cleanup').click()
+  await button('Storage').click()
+  await dialog.getByLabel('Label', { exact: true }).first().fill('Different')
+  await page.evaluate(() => { window.markerMode = 'unreadable' })
+  await button('Preview changes').click()
+  await dialog.getByText(/Cannot read this tab/).waitFor()
+  assert.equal(await button('Preview changes').isDisabled(), true)
+  assert.deepEqual(writes, [])
 })

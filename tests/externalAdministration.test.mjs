@@ -199,3 +199,73 @@ test('cleanup references survive failed removal and never match a new declaratio
   assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
   assert.equal(stored, '1')
 })
+
+test('unreadable storage is not confirmation that the cleanup slot is empty', async t => {
+  const { pendingCleanup, reserveCleanup, clearCleanup } = await import('../helper/probeCleanup.js?unavailable')
+  let mode = 'unreadable'
+  let stored = 'previous'
+  let touched = 0
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem() { if (mode === 'unreadable') throw new Error('Blocked'); return stored },
+    setItem() { touched++ },
+    removeItem() { touched++; stored = null },
+  } })
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'sessionStorage', descriptor)
+    else delete globalThis.sessionStorage
+  })
+  assert.deepEqual(pendingCleanup(), { unreadable: true })
+  assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
+  assert.equal(clearCleanup(), false)
+  assert.equal(touched, 0)
+  mode = 'available'
+  assert.equal(stored, 'previous')
+  assert.deepEqual(pendingCleanup(), {})
+  assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
+  stored = 'newer, unreviewed reference'
+  assert.equal(clearCleanup(), false)
+  assert.equal(touched, 0)
+})
+
+test('roll back only the reservation made by this call after a failed readback', async t => {
+  const { pendingCleanup, reserveCleanup } = await import('../helper/probeCleanup.js?readback')
+  let stored = null
+  let fault = ''
+  let pendingRead = false
+  let removed = 0
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem() {
+      if (pendingRead) {
+        pendingRead = false
+        if (fault === 'mismatch') return 'wrong readback'
+        throw new Error('Readback failed')
+      }
+      return stored
+    },
+    setItem(_, value) {
+      if (fault === 'set') throw new Error('Write refused')
+      stored = value
+      pendingRead = true
+    },
+    removeItem() {
+      removed++
+      if (fault === 'remove') throw new Error('Removal refused')
+      stored = null
+    },
+  } })
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'sessionStorage', descriptor)
+    else delete globalThis.sessionStorage
+  })
+  for (fault of ['set', 'mismatch', 'throw', 'remove']) {
+    assert.equal(reserveCleanup(state, 'incoming', 'library'), null)
+    if (fault !== 'remove') {
+      assert.equal(stored, null)
+      assert.equal(pendingCleanup(), null)
+    }
+  }
+  assert.equal(removed, 3)
+  assert.deepEqual(pendingCleanup(), { revision: state.revision, source: 0, destination: 1 })
+})
