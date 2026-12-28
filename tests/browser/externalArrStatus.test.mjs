@@ -62,8 +62,11 @@ async function dashboard(t, engine, { capability = true, enabled = true, minimal
     const { status, services, hold } = state
     const json = { services, detail: marker }
     state.calls.push({ method: request.method(), headers: await request.allHeaders() })
-    if (hold) await hold
-    await route.fulfill({ status, json })
+    if (hold) {
+      hold.received.resolve(request)
+      await hold.release.promise
+    }
+    try { await route.fulfill({ status, json }) } finally { hold?.settled.resolve() }
   })
   await page.goto(fixture.origin)
   await page.waitForFunction(() => window.dashboardProtectionFixture?.ready)
@@ -124,26 +127,62 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
   })
 }
 
-test('a replacement session cannot inherit a late snapshot, and sign-out discards rows and polling', async t => {
+test('a replacement session cannot inherit a late snapshot, and sign-out discards rows and polling', { timeout: 45_000 }, async t => {
   const { page, state } = await dashboard(t, chromium)
   const panel = statusPanel(page)
   await panel.getByText('Remote access denied').waitFor()
-  let release
-  state.hold = new Promise(resolve => { release = resolve })
+  const hold = { received: Promise.withResolvers(), release: Promise.withResolvers(), settled: Promise.withResolvers() }
+  state.hold = hold
   state.services = [{ ...row, label: 'Obsolete' }]
-  const started = page.waitForRequest('**/api/process/external-arr-services')
   await refresh(page)
-  await started
+  const obsolete = await hold.received.promise
+  const aborted = page.waitForEvent('requestfailed', { predicate: request => request === obsolete })
   state.hold = null
   state.services = [{ ...row, label: 'Replacement' }]
   await page.evaluate(() => dashboardProtectionFixture.setAuth())
   await panel.getByText('Replacement').waitFor()
   assert.equal(state.calls.at(-1).headers.authorization, 'Bearer second-token')
-  release()
+  hold.release.resolve()
+  await Promise.all([hold.settled.promise, aborted])
+  assert.equal(await panel.getByRole('listitem').count(), 1)
+  assert.match(await panel.innerText(), /Replacement/)
+  assert.doesNotMatch(await panel.innerText(), /Obsolete|Movies/)
   await page.evaluate(() => dashboardProtectionFixture.clearSession())
   await panel.getByText(/session has changed/).waitFor()
   assert.equal(await panel.getByRole('listitem').count(), 0)
   assert.doesNotMatch(await panel.innerText(), /Obsolete|Replacement|Movies/)
+  assert.deepEqual(state.errors, [])
+})
+
+test('401 clears private rows, waits for the shared session, and allows one-shot manual retry', { timeout: 45_000 }, async t => {
+  const { page, state } = await dashboard(t, chromium)
+  const panel = statusPanel(page)
+  await panel.getByText('Remote access denied').waitFor()
+  await page.clock.install()
+  state.status = 401
+  await refresh(page)
+  await panel.getByText(/session renews/).waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 0)
+  await page.clock.fastForward(65_000)
+  assert.equal(state.calls.length, 2)
+
+  // A manual retry may fail too. No recursive refresh or background retries.
+  await refresh(page)
+  await panel.getByRole('button', { name: 'Refresh external status', disabled: false }).waitFor()
+  await page.clock.fastForward(65_000)
+  assert.equal(state.calls.length, 3)
+  assert.equal(state.calls[2].headers.authorization, 'Bearer first-token')
+  assert.equal(await panel.getByRole('listitem').count(), 0)
+
+  state.status = 200
+  state.services = [{ ...row, label: 'Renewed' }]
+  await page.evaluate(() => {
+    dashboardProtectionFixture.renewSession()
+    dashboardProtectionFixture.renewSession()
+  })
+  await panel.getByText('Renewed').waitFor()
+  assert.equal(state.calls.length, 4)
+  assert.equal(state.calls[3].headers.authorization, 'Bearer renewed-token')
   assert.deepEqual(state.errors, [])
 })
 
@@ -199,9 +238,14 @@ test('packaged dashboard and Nitro keep the status read on DUMB and fail closed 
     t.after(() => browser.close())
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
     page.setDefaultTimeout(15_000)
+    let refreshRequests = 0
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/auth/refresh') refreshRequests++
+    })
     await page.context().addCookies([{ name: 'gateway', value: 'example-cookie', url: origin }])
     await page.addInitScript(() => {
       localStorage.setItem('dumb_access_token', 'fixture-dashboard')
+      localStorage.setItem('dumb_refresh_token', 'fixture-refresh')
       localStorage.setItem('dumb_remember_me', 'true')
     })
     await page.route('**/*', route => new URL(route.request().url()).origin === origin
@@ -237,10 +281,23 @@ test('packaged dashboard and Nitro keep the status read on DUMB and fail closed 
     await panel.getByText(/session has changed/).waitFor()
     assert.equal(await panel.getByRole('listitem').count(), 0)
     assert.ok(state.calls.length >= 5)
+    assert.equal(refreshRequests, 0)
+    assert.equal(await page.evaluate(() => localStorage.getItem('dumb_refresh_token')), 'fixture-refresh')
     for (const call of state.calls) {
       assert.equal(call.method, 'GET')
       assert.equal(call.url, '/process/external-arr-services')
       assert.equal(call.headers.authorization, 'Bearer fixture-dashboard')
       assert.equal(call.headers.cookie, undefined)
     }
+    const reads = state.calls.length
+    state.status = 200
+    state.response = { services: [{ ...row, label: 'Session renewed' }] }
+    await page.evaluate(() => {
+      localStorage.setItem('dumb_access_token', 'fixture-renewed')
+      window.dispatchEvent(new Event('dumb:session-change'))
+    })
+    await panel.getByText('Session renewed').waitFor()
+    assert.equal(state.calls.length, reads + 1)
+    assert.equal(state.calls.at(-1).headers.authorization, 'Bearer fixture-renewed')
+    assert.equal(refreshRequests, 0)
   })

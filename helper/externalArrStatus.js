@@ -1,10 +1,14 @@
 // The proxy and dashboard both project this small, read-only contract. Never
 // turn unrecognized upstream text or a partial list into a plausible snapshot.
 const opaque = value => typeof value === 'string' && /^[\w.-]{1,128}$/.test(value)
-const timestamp = value => value === null || (
-  typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(value)
-  && Number.isFinite(Date.parse(value))
-)
+function timestamp(value) {
+  if (value === null) return true
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(value)) return false
+  // Date accepts some impossible dates and 24:00 by rolling into the next
+  // day. Round-trip the UTC calendar fields without losing subsecond precision.
+  const parsed = new Date(value)
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 19) === value.slice(0, 19)
+}
 const validCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 100
 const invalid = () => { throw new Error('Invalid external service status') }
 

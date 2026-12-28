@@ -19,7 +19,8 @@ const message = computed(() => ({
   unavailable: 'External status is temporarily unavailable.',
   stale: 'Refresh failed. Showing stale observations from the last successful read.',
   denied: 'You do not have permission to inspect external services.',
-  session: 'Your session has changed or expired. Sign in again to read external status.',
+  session: 'Your session has changed or expired. External status will reload when your session renews. You can also retry.',
+  signedOut: 'Your session has changed. Sign in to read external status.',
   unsupported: 'This backend does not support external status.',
 })[state.value])
 
@@ -33,7 +34,7 @@ function clear() {
   pending = session = null
   services.value = []
   busy.value = false
-  state.value = 'session'
+  state.value = 'signedOut'
 }
 function synchronize() {
   const bearer = auth.getAccessToken()
@@ -59,6 +60,9 @@ async function refresh() {
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
     })
     if (pending !== request || session !== auth.getAccessToken()) return
+    // Leave renewal to the shared session manager. A new bearer triggers
+    // synchronize once; a rejected status read never refreshes credentials,
+    // signs the operator out or polls again with the same rejected bearer.
     if ([401, 403, 404].includes(response.status)) {
       clearInterval(clock)
       services.value = []
@@ -133,7 +137,7 @@ onBeforeUnmount(() => {
         <p>Read-only · Managed outside DUMB</p>
       </div>
       <button
-        v-if="state !== 'session' && state !== 'unsupported'"
+        v-if="state !== 'signedOut' && state !== 'unsupported'"
         class="dashboard-action" type="button" :disabled="busy" @click="refresh"
       >
         <span aria-hidden="true" class="material-symbols-rounded" :class="{ 'animate-spin': busy }">refresh</span>

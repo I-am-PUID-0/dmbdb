@@ -41,6 +41,20 @@ test('status projection is all-or-nothing and does not pass through private fiel
   ]) assert.throws(() => externalArrSnapshot({ services: [{ ...row, ...patch }] }))
 })
 
+test('connection and health times reject impossible UTC calendar values without rolling over', () => {
+  for (const time of ['2024-02-29T23:59:59Z', '2000-02-29T00:00:00.123456789+00:00']) {
+    const valid = { ...row, checked_at: time, health: { ...health, checked_at: time } }
+    assert.deepEqual(externalArrSnapshot({ services: [valid] }).services[0], valid)
+  }
+  for (const time of [
+    '2026-02-29T00:00:00Z', '2100-02-29T23:59:59+00:00', '2026-04-31T12:00:00Z',
+    '2026-01-01T24:00:00Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:60Z',
+  ]) {
+    assert.throws(() => externalArrSnapshot({ services: [{ ...row, checked_at: time }] }))
+    assert.throws(() => externalArrSnapshot({ services: [{ ...row, health: { ...health, checked_at: time } }] }))
+  }
+})
+
 test('unknown is not healthy and initially fresh observations expire even without another response', () => {
   const cold = {
     ...row, status: 'unknown', freshness: 'unknown', checked_at: null, version: null,

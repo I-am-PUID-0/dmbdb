@@ -77,6 +77,7 @@ window.dashboardProtectionFixture={
  async setKey(name,key){state.processes.find(row=>row.process_name===name).config_key=key;await Vue.nextTick()},
  async setVersion(name,version){const row=states.get('dashboardUpdateRows').value.find(x=>x.process_name===name);row.update_status={...row.update_status,available_version:version};await Vue.nextTick()},
  async setAuth(){state.token='second-token';state.auth.user={username:'second'};await Vue.nextTick()},
+ renewSession(){state.token='renewed-token';window.dispatchEvent(new Event('dumb:session-change'))},
  clearSession(){state.token=null;window.dispatchEvent(new Event('dumb:session-change'))},
  async removeTarget(name){state.processes=state.processes.filter(row=>row.process_name!==name);await Vue.nextTick()},
  unmount:()=>app.unmount(),
