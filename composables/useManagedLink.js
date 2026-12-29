@@ -195,7 +195,7 @@ export function useManagedLink({ input, busy, refresh }) {
   async function reload({ op, get, check, token }) {
     op.refreshing = true
     if (verifyAccount) {
-      const identity = token && await auth.verifyToken(token)
+      const identity = token && await auth.verifyToken(token, { signal: op.controller.signal })
       check()
       const verified = identity?.valid === true && typeof identity.username === 'string' && identity.username.length > 0
       if (!verified || identity.username !== store.user?.username) {

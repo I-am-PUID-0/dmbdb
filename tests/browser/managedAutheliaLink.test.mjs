@@ -239,6 +239,51 @@ for (const engine of [chromium, firefox]) describe(engine.name() + ' managed Aut
     })
   }
 
+  test('a second token change cancels pending identity verification before a retry', { timeout: 60_000 }, async t => {
+    const ui = await mount(t, 'settings', { enabled: false })
+    await reviewPlan(ui, 'manual')
+    const replaceToken = value => ui.page.evaluate(newValue => {
+      const key = 'dumb_access_token'
+      localStorage.setItem(key, newValue)
+      dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }))
+    }, value)
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    let checks = 0
+    ui.state.intercept = async key => {
+      if (key !== 'POST /api/auth/verify') return
+      if (++checks === 1) {
+        started.resolve()
+        await release.promise
+        return { json: { valid: true, username: 'stale' } }
+      }
+      return { json: { valid: true, username: 'first' } }
+    }
+    try {
+      await replaceToken('first-rotation')
+      await ui.retry.click()
+      await started.promise
+      const before = ui.state.reads.length
+      await replaceToken('second-rotation')
+      // The first verification is still held. Its cancellation must release
+      // the busy state without reading provider data or restoring the plan.
+      await ui.page.locator('[data-testid="managed-link-retry"]:enabled').waitFor()
+      assert.equal(ui.state.reads.length, before)
+      assert.equal(await ui.confirm.isVisible(), false)
+      await ui.retry.click()
+      // Reconciliation returns to the stored local provider, not the
+      // unsaved managed draft from before the two session changes.
+      await ui.choice.waitFor({ state: 'hidden' })
+      const mode = ui.page.getByLabel(/^Authentication mode/)
+      assert.equal(await mode.inputValue(), 'local')
+      assert.equal(await mode.isEnabled(), true)
+      assert.equal(checks, 2)
+      assert.deepEqual(ui.state.writes, [])
+    } finally {
+      release.resolve()
+    }
+  })
+
   test('a managed review 401 fails without refreshing the session and retry only reads', { timeout: 60_000 }, async t => {
     const ui = await mount(t, 'wizard')
     await ui.choice.selectOption('tpa')
