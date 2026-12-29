@@ -30,6 +30,23 @@ export const buildManagedLinkFixture = () => buildVueComponentHarness(`
   globalThis.linkFixture = {
     setAccount,
     concurrentRead: () => axios.get('/api/fixture/read').then(result => result.status),
+    switchAfterAck(path) {
+      const id = axios.interceptors.response.use(response => {
+        if (!response.config.url.endsWith('/' + path)) return response
+        axios.interceptors.response.eject(id)
+        const field = path === 'tpa-route' ? 'target_https' : 'local_fallback_enabled'
+        const value = response.data[field]
+        let queued = false
+        // Schedule the switch from inside acknowledgement validation. It runs
+        // before the awaiting confirmation can publish its result.
+        Object.defineProperty(response.data, field, { get() {
+          if (!queued) queueMicrotask(() => setAccount('second'))
+          queued = true
+          return value
+        } })
+        return response
+      })
+    },
   }
   app.mount('#app')
 `, {

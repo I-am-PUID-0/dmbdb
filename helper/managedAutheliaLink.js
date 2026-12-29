@@ -13,6 +13,8 @@ const dnsName = name => name.length <= 253 && name.includes('.') && name.split('
   label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),
 )
 
+const callbackPath = '/api/auth/oidc/callback'
+
 function publicUrl(value, originOnly = false) {
   let url
   try { url = new URL(value) } catch { /* rejected below */ }
@@ -20,8 +22,10 @@ function publicUrl(value, originOnly = false) {
     url && typeof value === 'string' && /^https:\/\/[^/]/i.test(value)
     && dnsName(url.hostname) && !url.username && !url.password
     && !/[?#\\\s]/.test(value) && (!originOnly || url.pathname === '/')
-    && !validateOidcRedirectUri(url.origin + '/api/auth/oidc/callback')
-    && (!originOnly || [url.origin, url.origin + '/'].includes(value)),
+    && !validateOidcRedirectUri(url.origin + callbackPath)
+    // Validate the original structure before comparing normalized origins.
+    // URL alone would erase dot segments, empty credentials and empty ports.
+    && (!originOnly || /^https:\/\/[a-z0-9.-]+(?::\d+)?\/?$/i.test(value)),
     originOnly ? 'Use the public DUMB HTTPS origin without a path.' : 'Check the managed Authelia issuer URL.',
   )
   return url
@@ -84,8 +88,14 @@ export function managedLinkPlan(input, status, discovery) {
     'The managed issuer changed. Retry checks and review the new issuer.')
   const issuer = publicUrl(link.issuer_url)
   const origin = publicUrl(link.dumb_public_url, true)
-  const callback = origin.origin + '/api/auth/oidc/callback'
-  requireEvidence(wizard || input.callback === callback, 'Check the exact DUMB redirect URI.')
+  const callback = origin.origin + callbackPath
+  if (!wizard) {
+    const redirect = input.callback
+    requireEvidence(typeof redirect === 'string' && redirect.endsWith(callbackPath)
+      && !validateOidcRedirectUri(redirect)
+      && publicUrl(redirect.slice(0, -callbackPath.length), true).origin === origin.origin,
+      'Check the exact DUMB redirect URI.')
+  }
   requireEvidence(routing === 'manual' || routing === 'tpa', 'Choose how to handle the public routes.')
   const plan = {
     link: { ...link, dumb_public_url: origin.origin },

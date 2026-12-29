@@ -105,14 +105,18 @@ export function useManagedLink({ input, busy, refresh }) {
       check()
       return data
     }
-    const post = async (name, path, body, confirmed) => {
+    const post = async (name, path, body, confirmed, record) => {
       check()
       op.sent = true
       op.pending = name
       const { data } = await axios.post(root + path, body, { signal, skipAuthReplay: true })
       check()
       if (!confirmed(data)) throw new ManagedLinkError('The response did not confirm the reviewed action.')
+      // Commit the receipt in the same turn as validation. A session
+      // change before the caller resumes can then discard it exactly once.
+      check()
       op.pending = ''
+      record()
     }
     current = op
     busy.value = true
@@ -181,13 +185,16 @@ export function useManagedLink({ input, busy, refresh }) {
       for (const step of plan.routes) {
         await recheck()
         const label = step.request.application === 'authelia' ? 'Authelia portal route' : 'DUMB route'
-        await context.post(label, 'tpa-route', step.request, data => routeConfirmed(step, data))
-        outcome += label + ' confirmed. '
+        await context.post(label, 'tpa-route', step.request, data => routeConfirmed(step, data), () => {
+          outcome += label + ' confirmed. '
+        })
       }
       await recheck()
-      await context.post('DUMB sign-in', 'link-dumb', plan.link, data => linkConfirmed(plan, data))
-      outcome += linked
-      expectedLink = { mode: plan.link.mode, issuer: plan.link.issuer_url, callback: plan.callback }
+      await context.post('DUMB sign-in', 'link-dumb', plan.link, data => linkConfirmed(plan, data), () => {
+        outcome += linked
+        expectedLink = { mode: plan.link.mode, issuer: plan.link.issuer_url, callback: plan.callback }
+      })
+      context.check()
       await reload(context)
     })
   }

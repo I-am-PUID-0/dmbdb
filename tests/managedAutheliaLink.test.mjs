@@ -34,6 +34,41 @@ test('Settings reviews only the portal; wizard verifies both targets, in order',
   assert.equal(plan.routes[0].hostname, 'login.example.org')
 })
 
+test('equivalent HTTPS host casing and default ports give both forms the same callback', () => {
+  const settings = managedLinkPlan({ ...input, callback: 'https://DUMB.Example.ORG:443/api/auth/oidc/callback' }, status, discovery)
+  const service = managedLinkPlan({
+    ...wizard, link: { ...input.link, dumb_public_url: 'HTTPS://DUMB.Example.ORG:443/' },
+  }, status, discovery)
+  assert.equal(settings.callback, callback)
+  assert.equal(service.callback, callback)
+  assert.equal(service.link.dumb_public_url, origin)
+  assert.equal(service.routes[1].request.public_url, origin)
+  const otherPort = managedLinkPlan({
+    ...input, callback: origin + ':8443/api/auth/oidc/callback',
+    link: { ...input.link, dumb_public_url: origin + ':8443' },
+  }, status, discovery)
+  assert.equal(otherPort.callback, origin + ':8443/api/auth/oidc/callback')
+})
+
+test('normalizing a public origin never hides credentials, path changes or mismatched callbacks', () => {
+  for (const bad of [
+    'http://dumb.example.org', 'https://user@dumb.example.org', 'https://@dumb.example.org',
+    'https:///dumb.example.org', 'https://dumb.example.org:', 'https://dumb.example.org?bad',
+    origin + '#', origin + '/.', origin + '/sub/..', origin + '/%2e', origin + '//', origin + '/path',
+  ]) {
+    assert.throws(() => managedLinkPlan({
+      ...wizard, link: { ...input.link, dumb_public_url: bad },
+    }, status, discovery), ManagedLinkError)
+    assert.throws(() => managedLinkPlan({
+      ...input, callback: bad + '/api/auth/oidc/callback',
+    }, status, discovery), ManagedLinkError)
+  }
+  for (const bad of [callback + '?', callback + '#', callback + '/', origin + ':8443/api/auth/oidc/callback',
+    origin + '/API/auth/oidc/callback', 'https://other.example.org/api/auth/oidc/callback']) {
+    assert.throws(() => managedLinkPlan({ ...input, callback: bad }, status, discovery), ManagedLinkError)
+  }
+})
+
 test('manual routing is explicit and requires valid status but not TPA discovery', () => {
   const manual = { ...input, routing: 'manual' }
   for (const enabled of [true, false]) {

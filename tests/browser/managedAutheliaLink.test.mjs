@@ -191,6 +191,41 @@ for (const engine of [chromium, firefox]) describe(engine.name() + ' managed Aut
     assert.deepEqual(ui.state.writes, ['link-dumb'])
   })
 
+  for (const path of ['tpa-route', 'link-dumb']) {
+    test('switching accounts during ' + path + ' acknowledgement discards the receipt', { timeout: 60_000 }, async t => {
+      const ui = await mount(t, 'wizard')
+      await reviewPlan(ui, path === 'tpa-route' ? 'tpa' : 'manual')
+      await ui.page.evaluate(endpoint => window.linkFixture.switchAfterAck(endpoint), path)
+      const readsAfterWrite = []
+      ui.state.intercept = key => {
+        if (key.startsWith('GET ') && ui.state.writes.length) readsAfterWrite.push(key)
+      }
+      await ui.confirm.click()
+      await ui.retry.waitFor()
+      const expected = [path === 'tpa-route' ? 'authelia' : 'link-dumb']
+      assert.deepEqual(ui.state.writes, expected)
+      assert.deepEqual(readsAfterWrite, [])
+      assert.match(await ui.feedback.innerText(), /Session changed/)
+      assert.doesNotMatch(await ui.feedback.innerText(), /route confirmed|sign-in is linked/i)
+
+      // The new account has local settings. The previous link must not
+      // become its readback requirement or appear in its recovery message.
+      ui.state.provider = { mode: 'local', oidc: { enabled: false } }
+      ui.state.status.dumb_auth = { enabled: true, mode: 'local', oidc: { enabled: false } }
+      ui.state.status.managed.clients = []
+      const readback = ui.page.waitForResponse('**/api/auth/status')
+      await ui.retry.click()
+      await readback
+      await ui.feedback.waitFor()
+      assert.equal(readsAfterWrite.filter(key => key === 'GET /api/auth/provider').length, 1)
+      assert.doesNotMatch(await ui.feedback.innerText(), /route confirmed|sign-in is linked/i)
+      assert.match(await ui.feedback.innerText(), /Current settings refreshed/)
+      assert.equal(await ui.choice.isEnabled(), true)
+      assert.equal(await ui.confirm.isVisible(), false)
+      assert.deepEqual(ui.state.writes, expected)
+    })
+  }
+
   for (const username of ['first', 'second']) {
     test('a cross-tab token change hides the receipt until identity is checked: ' + username, { timeout: 60_000 }, async t => {
       const ui = await mount(t, 'settings', { enabled: false })
