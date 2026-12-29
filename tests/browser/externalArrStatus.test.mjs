@@ -204,6 +204,70 @@ test('401 clears private rows, waits for the shared session, and allows one-shot
   assert.deepEqual(state.errors, [])
 })
 
+test('a temporary manual retry failure cannot restart polling after access loss', async t => {
+  const { page, state } = await dashboard(t, chromium)
+  const panel = statusPanel(page)
+  await panel.getByText('Remote access denied').waitFor()
+  await page.clock.install()
+  const retry = panel.getByRole('button', { name: 'Refresh external status', disabled: false })
+  const assertPaused = async () => {
+    const reads = state.calls.length
+    await page.clock.fastForward(65_000)
+    await retry.waitFor()
+    assert.equal(state.calls.length, reads)
+    assert.equal(await panel.getByRole('listitem').count(), 0)
+  }
+  for (const denied of [401, 403]) {
+    state.status = denied
+    await refresh(page)
+    await panel.getByText(denied === 401 ? /session renews/ : /do not have permission/).waitFor()
+    state.status = 503
+    await refresh(page)
+    await panel.getByText(/temporarily unavailable/).waitFor()
+    await assertPaused()
+
+    // A subsequent malformed success is not a validated read either.
+    const previous = state.services
+    state.services = null
+    state.status = 200
+    await refresh(page)
+    await retry.waitFor()
+    await assertPaused()
+
+    // A validated read can resume normal polling even on the same account.
+    state.services = previous
+    const afterRetry = state.calls.length
+    await refresh(page)
+    await panel.getByText('Remote access denied').waitFor()
+    const nextRead = page.waitForRequest('**/api/process/external-arr-services')
+    await page.clock.fastForward(31_000)
+    await nextRead
+    await retry.waitFor()
+    assert.equal(state.calls.length, afterRetry + 2)
+  }
+  assert.deepEqual(state.errors, [])
+})
+
+test('labels that render identically show distinct IDs within each service family', async t => {
+  const { page, state } = await dashboard(t, chromium)
+  const panel = statusPanel(page)
+  await panel.getByText('Remote access denied').waitFor()
+  state.services = [
+    { ...row, label: 'Movie library' },
+    { ...sameLabel, label: 'Movie   library' },
+    { ...series, label: 'Movie library' },
+  ]
+  await refresh(page)
+  await panel.getByRole('heading', { name: /Movie library/ }).first().waitFor()
+  assert.deepEqual(await panel.locator('h3 code').allTextContents(), ['aaaaaaaaa', 'aaaaaaaac'])
+  assert.equal(await panel.getByRole('heading', { name: 'Movie library', exact: true }).count(), 1)
+  state.services = [{ ...sameLabel, label: 'Cafe\u0301' }, { ...row, label: 'Café' }]
+  await refresh(page)
+  await panel.getByText(/Café/).waitFor()
+  assert.deepEqual(await panel.locator('h3 code').allTextContents(), ['aaaaaaaac', 'aaaaaaaaa'])
+  assert.deepEqual(state.errors, [])
+})
+
 test('unsupported, unauthenticated and minimal dashboards make no extra status requests', async t => {
   for (const options of [
     { capability: null }, { capability: 'true' }, { enabled: false },

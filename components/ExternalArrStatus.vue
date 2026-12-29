@@ -27,6 +27,8 @@ const message = computed(() => ({
 // Keep observations local to this dashboard instance, never in the process
 // store. Abort as well as discard late results when the session changes.
 let session, pending, timer, clock
+// A failed manual retry may change the message, but must not rearm a rejected session.
+let pollingPaused = false
 function clear() {
   clearTimeout(timer)
   clearInterval(clock)
@@ -42,6 +44,7 @@ function synchronize() {
   clear()
   if (!bearer) return
   session = bearer
+  pollingPaused = false
   state.value = 'loading'
   void refresh()
 }
@@ -62,8 +65,9 @@ async function refresh() {
     if (pending !== request || session !== auth.getAccessToken()) return
     // Leave renewal to the shared session manager. A new bearer triggers
     // synchronize once; a rejected status read never refreshes credentials,
-    // signs the operator out or polls again with the same rejected bearer.
+    // signs the operator out or resumes polling without a validated read.
     if ([401, 403, 404].includes(response.status)) {
+      pollingPaused = true
       clearInterval(clock)
       services.value = []
       state.value = { 401: 'session', 403: 'denied', 404: 'unsupported' }[response.status]
@@ -72,6 +76,7 @@ async function refresh() {
     if (response.status !== 200) throw new Error()
     const snapshot = externalArrSnapshot(await response.json())
     if (pending !== request || session !== auth.getAccessToken()) return
+    pollingPaused = false
     now.value = Date.now()
     services.value = snapshot.services
     state.value = snapshot.services.length ? 'ready' : 'empty'
@@ -84,17 +89,29 @@ async function refresh() {
       pending = null
       busy.value = false
       if (session !== auth.getAccessToken()) synchronize()
-      else if (!['session', 'denied', 'unsupported'].includes(state.value)) timer = setTimeout(refresh, 30_000)
+      else if (!pollingPaused) timer = setTimeout(refresh, 30_000)
     }
   }
 }
 
-const identities = computed(() => services.value.map(row => {
-  const sameName = services.value.filter(other => other.service_key === row.service_key && other.label === row.label)
-  let length = 8
-  while (length < row.id.length && sameName.some(other => other.id !== row.id && other.id.slice(0, length) === row.id.slice(0, length))) length++
-  return { ...row, identifier: sameName.length > 1 ? row.id.slice(0, length) : '' }
-}))
+const identities = computed(() => {
+  // Compare what the heading renders, but preserve the original label and ID.
+  const groups = new Map()
+  const grouped = services.value.map(row => {
+    const label = row.label.normalize('NFC').trim().replace(/\s+/gu, ' ')
+    const key = row.service_key + ':' + label
+    if (!groups.has(key)) groups.set(key, [])
+    const ids = groups.get(key)
+    ids.push(row.id)
+    return { row, ids }
+  })
+  return grouped.map(({ row, ids }) => {
+    if (ids.length === 1) return { ...row, identifier: '' }
+    let length = 8
+    while (length < row.id.length && ids.some(id => id !== row.id && id.startsWith(row.id.slice(0, length)))) length++
+    return { ...row, identifier: row.id.slice(0, length) }
+  })
+})
 
 const rows = computed(() => identities.value.map(row => {
   const freshness = state.value === 'stale' ? 'stale' : observationFreshness(row, now.value)
