@@ -85,6 +85,7 @@ const canAct = action => actionAvailable(action) && Boolean(actionText(action))
   && actionConfirmation.value === actionText(action) && acknowledgeBackup.value && acknowledgeTarget.value
 const invalidate = () => {
   revision++
+  pendingAction.value = null
   preview.value = null
   preparationMessage.value = ''
   confirmation.value = ''
@@ -104,7 +105,7 @@ watch(() => job.value?.status, status => {
 })
 watch(() => props.open, async open => {
   if (clockTimer) clearInterval(clockTimer)
-  if (!open) { password.value = ''; actionConfirmation.value = ''; protectionDeferred.value = false; invalidate(); return }
+  if (!open) { password.value = ''; error.value = ''; actionConfirmation.value = ''; protectionDeferred.value = false; invalidate(); return }
   now.value = Date.now()
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   await refresh({ force: true, postgresOnly: true })
@@ -141,7 +142,7 @@ const makePreview = async () => {
   const requestRevision = revision
   try {
     await requestPreview(target, requestRevision)
-  } catch (value) { error.value = infinidyskV2ErrorText(value) }
+  } catch (value) { if (requestRevision === revision && props.open) error.value = infinidyskV2ErrorText(value) }
   finally { delete target.password }
 }
 const prepareTarget = async () => {
@@ -165,6 +166,9 @@ const prepareTarget = async () => {
 }
 const run = async action => {
   if (pendingAction.value || (action === 'start' ? !canStart.value : !canAct(action))) return
+  // Closing the panel or switching jobs invalidates only local form state.
+  // The shared controller still reconciles the in-flight operation.
+  const requestRevision = revision
   const interrupt = action === 'cutover' && stopNow.value
   protectionDeferred.value = false
   error.value = ''
@@ -179,14 +183,19 @@ const run = async action => {
       ...(interrupt ? { protection_override: 'stop_now', protection_review_id: protection.value.reviewId } : {}),
     }, action === 'start' ? { preview_id: preview.value.preview_id } : interrupt ? { consentKey: stopConsent.value } : {})
   } catch (value) {
+    if (requestRevision !== revision || !props.open) return
     const detail = value?.response?.data?.detail
     if (action === 'cutover' && value?.response?.status === 409 && typeof detail === 'string'
       && detail.startsWith('Library protection deferred PostgreSQL cutover.')) {
       protectionDeferred.value = true
     } else error.value = infinidyskV2ErrorText(value)
     if (unconfirmedStart.value) uncertainErrorRequest = state.value.postgresMutation.request_id
+  } finally {
+    if (requestRevision === revision && props.open) {
+      actionConfirmation.value = ''
+      invalidate()
+    }
   }
-  finally { pendingAction.value = null; actionConfirmation.value = ''; invalidate() }
 }
 </script>
 

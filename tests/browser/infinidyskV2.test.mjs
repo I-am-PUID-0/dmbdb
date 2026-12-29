@@ -300,6 +300,8 @@ const fixture = async (scenario = 'major') => {
       return send({ job: state.pgJob })
     }
     if (req.url === `${base}/postgres/cutover`) {
+      await state.pgCutoverGate
+      if (state.pgCutoverFailure) { res.statusCode = 409; return send({ detail: state.pgCutoverFailure }) }
       if (state.pgDefer) {
         state.pgProtection = state.pgDefer.review
         res.statusCode = 409
@@ -3150,6 +3152,51 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       assert.doesNotMatch(await page.evaluate(() => JSON.stringify(sessionStorage)), /review-one|review-two|stop_now/)
       assert.equal(await panel.count(), 0)
     } finally { await opened?.close(); await browser?.close(); await app.close() }
+  })
+
+  test(name + ': a late cutover rejection cannot overwrite a reopened panel or its next preview', { timeout: 60000 }, async () => {
+    const app = await fixture('postgres')
+    app.state.syncing = true
+    app.state.pgJob = { job_id: 'pg-late', operation: 'infinidysk_v2_postgres', status: 'syncing', stage: 'syncing' }
+    let browser, release
+    try {
+      browser = await type.launch({ headless: true })
+      const page = await browser.newPage()
+      await page.goto(app.origin + '/?postgres')
+      const submitAndClose = async () => {
+        app.state.pgCutoverGate = new Promise(resolve => { release = resolve })
+        await page.getByTestId('v2-pg-backup').check()
+        await page.getByTestId('v2-pg-target-ack').check()
+        await page.getByTestId('v2-pg-action-confirmation').fill('SWITCH TO POSTGRESQL')
+        const sent = page.waitForRequest(request => request.url().endsWith('/postgres/cutover'))
+        await page.getByTestId('v2-pg-cutover').click(); await sent
+        await page.getByRole('button', { name: 'Close InfiniDysk 2 database conversion' }).click()
+      }
+      app.state.pgDefer = {}
+      await submitAndClose()
+      await page.evaluate(() => window.fixtureOpen())
+      await page.getByTestId('v2-postgres-panel').waitFor()
+      release()
+      await page.getByTestId('v2-pg-cutover').waitFor()
+      assert.equal(await page.getByTestId('v2-pg-protection').count(), 0, 'The old panel does not own a deferred decision here')
+
+      await submitAndClose()
+      app.state.pgCutoverFailure = 'Previous session refused the switch.'
+      app.state.pgJob = null; app.state.syncing = false
+      await page.evaluate(() => { window.fixtureReset(); window.fixtureOpen() })
+      await page.getByTestId('v2-pg-preview').click()
+      await page.getByTestId('v2-review').waitFor()
+      await page.getByTestId('v2-pg-confirmation').fill('COPY TO NEW POSTGRESQL DATABASE')
+      await page.getByTestId('v2-pg-backup').check()
+      const oldResponse = page.waitForResponse(response => response.url().endsWith('/postgres/cutover') && response.status() === 409)
+      release(); await oldResponse
+      await page.evaluate(() => window.fixtureRefreshSettled())
+      assert.equal(await page.getByRole('alert').count(), 0)
+      assert.equal(await page.getByTestId('v2-pg-confirmation').inputValue(), 'COPY TO NEW POSTGRESQL DATABASE')
+      assert.equal(await page.getByTestId('v2-pg-backup').isChecked(), true)
+      assert.equal(app.state.calls.filter(call => call.path.endsWith('/postgres/cutover')).length, 2)
+      assert.equal(app.state.calls.some(call => call.path.endsWith('/postgres/start')), false)
+    } finally { release?.(); await browser?.close(); await app.close() }
   })
 
   test(name + ': PG recovery shows evidence without phantom actions and distinguishes a verified external switch', { timeout: 60000 }, async () => {
