@@ -40,10 +40,25 @@ const statusPanel = page => page.getByRole('region', { name: 'External services'
 const refresh = page => statusPanel(page).getByRole('button', { name: 'Refresh external status' }).click()
 const waitForDashboard = page => page.getByRole('heading', { name: /services · 2/i }).waitFor()
 
-async function dashboard(t, engine, { capability = true, enabled = true, minimal = false, mode = 'local' } = {}) {
+const mobile = { width: 390, height: 844 }
+const desktop = { width: 1280, height: 800 }
+
+async function assertRowLayout(panel, expectedColumns) {
+  assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+  const rows = await panel.getByRole('listitem').evaluateAll(items => items.map(item => ({
+    fits: item.scrollWidth <= item.clientWidth,
+    columns: new Set(Array.from(item.children, cell => cell.getBoundingClientRect().left)).size,
+  })))
+  assert.equal(rows.length, 3)
+  for (const row of rows) assert.deepEqual(row, { fits: true, columns: expectedColumns })
+}
+
+async function dashboard(t, engine, {
+  capability = true, enabled = true, authenticated = true, minimal = false, mode = 'local', viewport = mobile,
+} = {}) {
   const browser = await engine.launch()
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  const page = await browser.newPage({ viewport })
   page.setDefaultTimeout(10_000)
   await page.context().addCookies([{ name: 'gateway', value: 'example-gateway', url: fixture.origin }])
   const errors = []
@@ -51,11 +66,11 @@ async function dashboard(t, engine, { capability = true, enabled = true, minimal
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => messages.push(message.text()))
   await page.addInitScript(input => {
-    window.dashboardAuth = { isAuthEnabled: input.enabled, authMode: input.mode }
+    window.dashboardAuth = { isAuthEnabled: input.enabled, isAuthenticated: input.authenticated, authMode: input.mode }
     window.dashboardCapabilities = input.capabilities
     window.dashboardProcessesLoaded = true
     localStorage.setItem('dumb.minimalMode', String(input.minimal))
-  }, { enabled, minimal, mode, capabilities: capability === null ? existing : { ...existing, external_arr_status: capability } })
+  }, { enabled, authenticated, minimal, mode, capabilities: capability === null ? existing : { ...existing, external_arr_status: capability } })
   const state = { calls: [], errors, messages, status: 200, services: [row, sameLabel, series] }
   await page.route('**/api/process/external-arr-services**', async route => {
     const request = route.request()
@@ -73,9 +88,12 @@ async function dashboard(t, engine, { capability = true, enabled = true, minimal
   return { page, state }
 }
 
-for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
+for (const [name, engine, viewport] of [
+  ['chromium mobile', chromium, mobile], ['chromium desktop', chromium, desktop],
+  ['firefox mobile', firefox, mobile], ['firefox desktop', firefox, desktop],
+]) {
   test(name + ': external status never changes local inventory or exposes service controls and private failures', async t => {
-    const { page, state } = await dashboard(t, engine, { mode: 'oidc' })
+    const { page, state } = await dashboard(t, engine, { mode: 'oidc', viewport })
     await waitForDashboard(page)
     const panel = statusPanel(page)
     await panel.getByText('Remote access denied').waitFor()
@@ -97,7 +115,7 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     await refresh(page)
     await panel.getByText('W'.repeat(120)).waitFor()
     assert.equal(await panel.locator('time').count(), 3)
-    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+    await assertRowLayout(panel, viewport === desktop ? 3 : 1)
     state.status = 503
     await refresh(page)
     await panel.getByText(/Showing stale observations/).waitFor()
@@ -187,7 +205,11 @@ test('401 clears private rows, waits for the shared session, and allows one-shot
 })
 
 test('unsupported, unauthenticated and minimal dashboards make no extra status requests', async t => {
-  for (const options of [{ capability: null }, { capability: 'true' }, { enabled: false }, { minimal: true }]) {
+  for (const options of [
+    { capability: null }, { capability: 'true' }, { enabled: false },
+    // Leave the fixture bearer present: a token alone must not bypass a signed-out store.
+    { enabled: true, authenticated: false }, { minimal: true },
+  ]) {
     const { page, state } = await dashboard(t, chromium, options)
     if (options.minimal) await page.getByRole('heading', { name: 'Enabled services' }).waitFor()
     else await waitForDashboard(page)
@@ -236,7 +258,7 @@ test('packaged dashboard and Nitro keep the status read on DUMB and fail closed 
     const origin = await createPackagedDashboard(t, state)
     const browser = await chromium.launch()
     t.after(() => browser.close())
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+    const page = await browser.newPage({ viewport: mobile })
     page.setDefaultTimeout(15_000)
     let refreshRequests = 0
     page.on('request', request => {
@@ -265,7 +287,9 @@ test('packaged dashboard and Nitro keep the status read on DUMB and fail closed 
     await panel.getByText('Remote access denied').waitFor()
     assert.equal(await page.locator('[data-service-name="Movies"]').count(), 1)
     assert.equal(await panel.getByRole('listitem').count(), 3)
-    assert.equal(await panel.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+    await assertRowLayout(panel, 1)
+    await page.setViewportSize(desktop)
+    await assertRowLayout(panel, 3)
     state.status = 503
     await refresh(page)
     await panel.getByText(/Showing stale observations/).waitFor()
