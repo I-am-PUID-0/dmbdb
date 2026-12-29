@@ -62,8 +62,25 @@ window.play = () => fetch(base + '/api/items/book/file', { headers: { Range: 'by
   .then(async response => ({ status: response.status, range: response.headers.get('content-range'), body: await response.text() }));
 </script></body></html>`
 
+// The 3.x Next client uses a native subpath, unlike root-mounted Next apps.
+// Verify browser-managed assets as well as requests made by the injected adapter.
+const nextHtml = `<!doctype html><html><head>
+<link rel="stylesheet" href="/audiobookshelf/_next/static/style.css">
+<script async src="/audiobookshelf/_next/static/chunks/start.js"></script>
+</head><body>Library</body></html>`
+const nextEntry = `
+window.initialRouterPath = location.pathname;
+window.loadShelf = async () => {
+  const chunk = await import('./library.js');
+  const response = await fetch('/audiobookshelf/library/example?_rsc=fixture', {
+    headers: { RSC: '1', Accept: 'text/x-component' },
+  });
+  history.pushState({}, '', '/audiobookshelf/library/example');
+  return [chunk.client, await response.text(), getComputedStyle(document.body).color];
+};`
+
 for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]) {
-  test(`${name}: Audiobookshelf-style login, playback and Socket.IO keep their tab context`, { timeout: 90000 }, async () => {
+  test(`${name}: Audiobookshelf 2 and 3 keep native routes, assets, playback and Socket.IO in their tab`, { timeout: 90000 }, async () => {
     const requests = []
     const upstream = http.createServer(async (req, res) => {
       res.setHeader('content-type', 'application/json')
@@ -83,7 +100,19 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       for await (const chunk of req) body += chunk
       requests.push({ service, path, body, method: req.method, authorization: req.headers.authorization, range: req.headers.range })
       assert.equal(req.headers['x-dumb-ui-service'], undefined)
-      if (applicationPath === '/login') {
+      if (req.method === 'GET' && ['/login', '/library/example'].includes(applicationPath)) {
+        res.setHeader('content-type', 'text/html')
+        res.end(nextHtml)
+      } else if (applicationPath === '/_next/static/style.css') {
+        res.setHeader('content-type', 'text/css')
+        res.end('body { color: rgb(12, 34, 56); }')
+      } else if (applicationPath === '/_next/static/chunks/start.js' || applicationPath === '/_next/static/chunks/library.js') {
+        res.setHeader('content-type', 'text/javascript')
+        res.end(applicationPath.endsWith('/start.js') ? nextEntry : "export const client = 'next'")
+      } else if (applicationPath === '/library/example?_rsc=fixture' && req.headers.rsc === '1') {
+        res.setHeader('content-type', 'text/x-component')
+        res.end(service)
+      } else if (applicationPath === '/login') {
         res.end(JSON.stringify({ service, token: 'fixture-token' }))
       } else if (applicationPath === '/api/libraries') {
         res.end(JSON.stringify({ service, libraries: ['Audiobooks'] }))
@@ -175,6 +204,14 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await books.waitForFunction(() => typeof window.signIn === 'function')
       assert.equal((await books.evaluate(() => window.signIn())).service, 'audiobookshelf')
 
+      await books.goto(origin + '/ui/audiobookshelf/audiobookshelf/login')
+      for (const route of ['/audiobookshelf/login', '/audiobookshelf/library/example']) {
+        await books.waitForFunction(() => typeof window.loadShelf === 'function')
+        assert.equal(await books.evaluate(() => window.initialRouterPath), route)
+        assert.deepEqual(await books.evaluate(() => window.loadShelf()), ['next', 'audiobookshelf', 'rgb(12, 34, 56)'])
+        if (route.endsWith('/login')) await Promise.all([books.waitForNavigation(), books.evaluate(() => location.reload())])
+      }
+      assert.equal(requests.some(row => row.path.includes('/_next/') && (row.service !== 'audiobookshelf' || !row.path.startsWith('/audiobookshelf/_next/'))), false)
       const mainApi = await context.request.get(origin + '/api/process/processes')
       assert.deepEqual(await mainApi.json(), { service: 'dumb', path: '/process/processes' })
       const login = requests.find(request => request.service === 'audiobookshelf' && request.path === '/audiobookshelf/login')
