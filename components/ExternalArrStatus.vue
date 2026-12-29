@@ -98,7 +98,9 @@ const identities = computed(() => {
   // Compare what the heading renders, but preserve the original label and ID.
   const groups = new Map()
   const grouped = services.value.map(row => {
-    const label = row.label.normalize('NFC').trim().replace(/\s+/gu, ' ')
+    // Control characters are rejected upstream. Collapse only ordinary
+    // spaces here: nonbreaking and typographic spaces keep their width.
+    const label = row.label.normalize('NFC').replace(/ {2,}/g, ' ').replace(/^ | $/g, '')
     const key = row.service_key + ':' + label
     if (!groups.has(key)) groups.set(key, [])
     const ids = groups.get(key)

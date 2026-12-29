@@ -265,6 +265,15 @@ test('labels that render identically show distinct IDs within each service famil
   await refresh(page)
   await panel.getByText(/Café/).waitFor()
   assert.deepEqual(await panel.locator('h3 code').allTextContents(), ['aaaaaaaac', 'aaaaaaaaa'])
+
+  // These spaces survive normal browser layout; the names are already distinct.
+  const labels = ['Archive queue', 'Archive\u00a0\u00a0queue', 'Archive\u2003queue']
+  state.services = labels.map((label, i) => ({ ...row, id: String(i).repeat(32), label }))
+  await refresh(page)
+  const headings = panel.locator('h3')
+  await panel.getByRole('heading', { name: /Archive/ }).first().waitFor()
+  assert.equal(await headings.locator('code').count(), 0)
+  assert.deepEqual(await headings.allInnerTexts(), labels)
   assert.deepEqual(state.errors, [])
 })
 
