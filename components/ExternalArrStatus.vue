@@ -98,9 +98,12 @@ const identities = computed(() => {
   // Compare what the heading renders, but preserve the original label and ID.
   const groups = new Map()
   const grouped = services.value.map(row => {
-    // Control characters are rejected upstream. Collapse only ordinary
-    // spaces here: nonbreaking and typographic spaces keep their width.
-    const label = row.label.normalize('NFC').replace(/ {2,}/g, ' ').replace(/^ | $/g, '')
+    // Collapse ordinary spaces as HTML does, then compare each nonbreaking
+    // space as one space. Reversing the order would lose wider runs.
+    const label = row.label.normalize('NFC')
+      .replace(/ {2,}/g, ' ')
+      .replace(/^ | $/g, '')
+      .replaceAll('\u00a0', ' ')
     const key = row.service_key + ':' + label
     if (!groups.has(key)) groups.set(key, [])
     const ids = groups.get(key)

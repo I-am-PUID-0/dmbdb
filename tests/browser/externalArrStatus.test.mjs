@@ -274,6 +274,26 @@ test('labels that render identically show distinct IDs within each service famil
   await panel.getByRole('heading', { name: /Archive/ }).first().waitFor()
   assert.equal(await headings.locator('code').count(), 0)
   assert.deepEqual(await headings.allInnerTexts(), labels)
+
+  // A single nonbreaking space takes the same room as a single ordinary
+  // space. Preserve the number of spaces when comparing wider runs.
+  const paired = [
+    'Film list', 'Film\u00a0list', 'Film\u00a0\u00a0list', 'Film   \u00a0list', 'Film\u2003list',
+  ]
+  // Reuse prefixes across the two groups. Combining all four labels would
+  // unnecessarily extend the displayed IDs.
+  const ids = ['a', 'b', 'a', 'b', 'c'].map((prefix, i) => prefix.repeat(8) + String(i).repeat(24))
+  state.services = paired.map((label, i) => ({ ...row, id: ids[i], label }))
+  await refresh(page)
+  await panel.getByRole('heading', { name: /Film/ }).first().waitFor()
+  const displayed = await headings.evaluateAll(nodes => nodes.map(node => node.querySelector('code')?.textContent ?? null))
+  assert.deepEqual(displayed, ['aaaaaaaa', 'bbbbbbbb', 'aaaaaaaa', 'bbbbbbbb', null])
+  const originals = await headings.evaluateAll(nodes => nodes.map(node => {
+    const heading = node.cloneNode(true)
+    heading.querySelector('code')?.remove()
+    return heading.textContent.trimEnd()
+  }))
+  assert.deepEqual(originals, paired)
   assert.deepEqual(state.errors, [])
 })
 
