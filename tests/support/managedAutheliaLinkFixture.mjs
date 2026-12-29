@@ -80,6 +80,7 @@ export async function mountManagedLink(t, browser, bundle, screen, { enabled = t
     }
     if (url.pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: bundle })
     if (url.pathname === '/' + screen) return route.fulfill({ contentType: 'text/html', body: documentHtml })
+    if (url.pathname === '/login' && request.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: '<p>Sign in</p>' })
     if (url.pathname === '/favicon.ico') return route.fulfill({ status: 204, body: '' })
 
     const path = url.pathname.replace(/^\/api\/integrations\/authelia\//, '')

@@ -114,11 +114,12 @@ for (const engine of [chromium, firefox]) describe(engine.name() + ' managed Aut
       const ui = await mount(t, screen, { enabled: false })
       await reviewPlan(ui, 'manual')
       ui.state.intercept = key => {
-        if (key === 'GET status' && ui.state.writes.length) return failure
+        if (key === 'GET status' && ui.state.writes.length) return screen === 'settings' ? expired : failure
       }
       await ui.confirm.click()
       await ui.retry.waitFor()
       await linked(ui)
+      assert.equal(ui.state.refreshes, 0)
       assert.deepEqual(ui.state.writes, ['link-dumb'])
       assert.equal(await ui.confirm.isVisible(), false)
       assert.ok(!await ui.review.isVisible() || await ui.review.isDisabled())
@@ -134,7 +135,7 @@ for (const engine of [chromium, firefox]) describe(engine.name() + ' managed Aut
     })
   }
 
-  test('stale provider readback cannot unlock settings after a successful write', { timeout: 60_000 }, async t => {
+  test('stale provider readback cannot unlock settings after same-account token rotation', { timeout: 60_000 }, async t => {
     const ui = await mount(t, 'settings', { enabled: false })
     await reviewPlan(ui, 'manual')
     ui.state.intercept = key => {
@@ -147,12 +148,140 @@ for (const engine of [chromium, firefox]) describe(engine.name() + ' managed Aut
     await linked(ui)
     assert.equal(await ui.choice.isDisabled(), true)
     assert.deepEqual(ui.state.writes, ['link-dumb'])
+    await ui.page.evaluate(() => {
+      sessionStorage.setItem('dumb_access_token', 'rotated-same-account')
+      dispatchEvent(new Event('dumb:session-change'))
+    })
+    assert.match(await ui.feedback.innerText(), /DUMB sign-in is linked\./)
+    const staleCheck = ui.page.waitForResponse('**/api/auth/status')
+    await ui.retry.click()
+    await staleCheck
+    await ui.feedback.waitFor()
+    assert.equal(await ui.choice.isDisabled(), true)
+    assert.match(await ui.feedback.innerText(), /DUMB sign-in is linked\./)
+    assert.equal(await ui.retry.isEnabled(), true)
+    assert.deepEqual(ui.state.writes, ['link-dumb'])
     ui.state.intercept = null
     await ui.retry.click()
     await ui.retry.waitFor({ state: 'hidden' })
     assert.equal(await ui.choice.isEnabled(), true)
     assert.equal(await ui.page.getByLabel(/^Issuer URL/).inputValue(), issuer)
     assert.deepEqual(ui.state.writes, ['link-dumb'])
+  })
+
+  test('changing account clears the previous link outcome without replaying it', { timeout: 60_000 }, async t => {
+    const ui = await mount(t, 'settings', { enabled: false })
+    await reviewPlan(ui, 'manual')
+    ui.state.intercept = key => key === 'GET status' && ui.state.writes.length ? failure : null
+    await ui.confirm.click()
+    await ui.retry.waitFor()
+    await linked(ui)
+    await ui.page.evaluate(() => window.linkFixture.setAccount('second'))
+    assert.doesNotMatch(await ui.feedback.innerText(), /DUMB sign-in is linked\./)
+    assert.equal(await ui.choice.isDisabled(), true)
+    ui.state.intercept = null
+    ui.state.provider = { mode: 'local', oidc: { enabled: false } }
+    ui.state.status.dumb_auth = { enabled: true, mode: 'local', oidc: { enabled: false } }
+    await ui.retry.click()
+    await ui.retry.waitFor({ state: 'hidden' })
+    const mode = ui.page.getByLabel(/^Authentication mode/)
+    assert.equal(await mode.isEnabled(), true)
+    assert.equal(await mode.inputValue(), 'local')
+    assert.equal(await ui.page.getByText(/DUMB sign-in is linked\./).count(), 0)
+    assert.deepEqual(ui.state.writes, ['link-dumb'])
+  })
+
+  for (const username of ['first', 'second']) {
+    test('a cross-tab token change hides the receipt until identity is checked: ' + username, { timeout: 60_000 }, async t => {
+      const ui = await mount(t, 'settings', { enabled: false })
+      await reviewPlan(ui, 'manual')
+      ui.state.intercept = key => key === 'GET status' && ui.state.writes.length ? failure : null
+      await ui.confirm.click()
+      await ui.retry.waitFor()
+      await linked(ui)
+      // Storage notifications do not update this tab's Pinia username.
+      await ui.page.evaluate(() => {
+        const key = 'dumb_access_token'
+        localStorage.setItem(key, 'cross-tab')
+        dispatchEvent(new StorageEvent('storage', { key, newValue: 'cross-tab', storageArea: localStorage }))
+      })
+      assert.doesNotMatch(await ui.feedback.innerText(), /DUMB sign-in is linked\./)
+      assert.equal(await ui.choice.isDisabled(), true)
+      let checks = 0
+      ui.state.intercept = key => {
+        if (key === 'POST /api/auth/verify') {
+          checks++
+          return { json: { valid: true, username } }
+        }
+        if (key === 'GET /api/auth/provider') return { json: {
+          ...ui.state.provider, oidc: { ...ui.state.provider.oidc, issuer_url: issuer + '/previous' },
+        } }
+      }
+      const verified = ui.page.waitForResponse(response => new URL(response.url()).pathname === '/api/auth/verify')
+      await ui.retry.click()
+      assert.equal(new URL((await verified).url()).searchParams.get('token'), 'cross-tab')
+      await ui.feedback.waitFor()
+      assert.equal(checks, 1)
+      assert.equal(await ui.choice.isDisabled(), true)
+      assert.equal(await ui.confirm.isVisible(), false)
+      if (username === 'first') {
+        await linked(ui)
+        ui.state.intercept = null
+        await ui.retry.click()
+        await ui.retry.waitFor({ state: 'hidden' })
+        assert.equal(await ui.choice.isEnabled(), true)
+      } else {
+        const message = await ui.feedback.innerText()
+        assert.match(message, /reload/i)
+        assert.doesNotMatch(message, /DUMB sign-in is linked\./)
+      }
+      assert.deepEqual(ui.state.writes, ['link-dumb'])
+    })
+  }
+
+  test('a managed review 401 fails without refreshing the session and retry only reads', { timeout: 60_000 }, async t => {
+    const ui = await mount(t, 'wizard')
+    await ui.choice.selectOption('tpa')
+    ui.state.intercept = key => key === 'GET status' ? expired : null
+    await ui.review.click()
+    await ui.retry.waitFor()
+    assert.equal(ui.state.refreshes, 0)
+    assert.deepEqual(ui.state.writes, [])
+    assert.equal(await ui.confirm.isVisible(), false)
+    const before = ui.state.reads.length
+    ui.state.intercept = null
+    await ui.retry.click()
+    await ui.feedback.filter({ hasText: 'Current settings refreshed.' }).waitFor()
+    assert.ok(ui.state.reads.slice(before).includes('status'))
+    assert.deepEqual(ui.state.writes, [])
+    assert.equal(ui.state.refreshes, 0)
+  })
+
+  test('a managed read 401 settles before an unrelated pending refresh fails', { timeout: 60_000 }, async t => {
+    const ui = await mount(t, 'settings', { enabled: false })
+    await ui.choice.selectOption('manual')
+    const release = Promise.withResolvers()
+    ui.state.intercept = async key => {
+      if (key === 'GET /api/fixture/read' || key === 'GET status') return expired
+      if (key === 'POST /api/auth/refresh') {
+        await release.promise
+        return failure
+      }
+    }
+    const refreshing = ui.page.waitForRequest('**/api/auth/refresh')
+    await ui.page.evaluate(() => { window.linkFixture.concurrentRead().catch(() => {}) })
+    try {
+      await refreshing
+      await ui.review.click()
+      // The managed read must reject while the ordinary request is still held.
+      await ui.retry.waitFor()
+      assert.equal(await ui.retry.isEnabled(), true)
+    } finally {
+      release.resolve()
+      await ui.page.waitForURL('**/login')
+    }
+    assert.equal(ui.state.refreshes, 1)
+    assert.deepEqual(ui.state.writes, [])
   })
 
   test('a changed issuer path on the same hostname requires a new review', { timeout: 60_000 }, async t => {

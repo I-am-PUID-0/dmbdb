@@ -23,6 +23,7 @@ export function useManagedLink({ input, busy, refresh }) {
   let reviewedToken
   let outcome = ''
   let expectedLink
+  let verifyAccount = false
   let disposed = false
 
   function cancel() {
@@ -30,7 +31,7 @@ export function useManagedLink({ input, busy, refresh }) {
     reviewedToken = undefined
   }
 
-  function invalidate(sessionChanged = false) {
+  function invalidate(sessionChanged = false, forgetAccount = false) {
     if (current?.refreshing && !sessionChanged) return
     if (!flow.plan && !current && !flow.needsRefresh) {
       flow.feedback = ''
@@ -40,22 +41,32 @@ export function useManagedLink({ input, busy, refresh }) {
     cancel()
     current?.controller.abort()
     if (sessionChanged) {
-      outcome = ''
-      expectedLink = undefined
+      // A new token invalidates permission to submit. It cannot undo a
+      // completed write or make stale readback acceptable for this account.
+      if (forgetAccount) {
+        if (current) current.superseded = true
+        outcome = ''
+        expectedLink = undefined
+        verifyAccount = false
+      }
+      if (forgetAccount || (!flow.needsRefresh && !current?.sent)) flow.routing = ''
       flow.needsRefresh = true
-      flow.routing = ''
     }
     flow.error = true
     flow.feedback = sessionChanged
-      ? 'Session changed. Refresh the current account before continuing.'
+      ? ((verifyAccount ? '' : outcome) + ' Session changed. Refresh the current account before continuing.').trim()
       : 'The plan changed. Review the settings again.'
   }
 
-  const sessionChanged = () => invalidate(true)
+  const sessionChanged = () => invalidate(true, !auth.getAccessToken())
   const storageChanged = event => {
-    if (!event.key || event.key === 'dumb_access_token') sessionChanged()
+    if (event.key && event.key !== 'dumb_access_token') return
+    // Another tab can replace the token before this tab knows the account.
+    // Hide the receipt until a read verifies who is reconciling it.
+    if (flow.plan || current || flow.needsRefresh) verifyAccount = true
+    sessionChanged()
   }
-  watch(() => store.user?.username, sessionChanged, { flush: 'sync' })
+  watch(() => store.user?.username, () => invalidate(true, true), { flush: 'sync' })
   watch([() => store.isAuthEnabled, () => store.authMode], () => {
     if (!current?.applying) sessionChanged()
   }, { flush: 'sync' })
@@ -86,7 +97,11 @@ export function useManagedLink({ input, busy, refresh }) {
     }
     const get = async path => {
       check()
-      const { data } = await axios.get(path, { signal, headers: { 'Cache-Control': 'no-cache' } })
+      // Review and reconciliation must settle on a 401 even if another
+      // request is already refreshing. An explicit retry starts a new read.
+      const { data } = await axios.get(path, {
+        signal, skipAuthReplay: true, headers: { 'Cache-Control': 'no-cache' },
+      })
       check()
       return data
     }
@@ -107,7 +122,7 @@ export function useManagedLink({ input, busy, refresh }) {
       await action({ op, get, post, check, token })
     } catch (error) {
       cancel()
-      if (disposed) return
+      if (disposed || op.superseded) return
       const detail = error instanceof ManagedLinkError ? error.message : 'Could not verify the current settings.'
       if (op.pending) {
         const rejected = [400, 401, 403, 409, 422].includes(error.response?.status)
@@ -118,7 +133,10 @@ export function useManagedLink({ input, busy, refresh }) {
       if (op.sent) flow.needsRefresh = true
       flow.error = true
       flow.feedback = [
-        outcome, op.refreshing ? 'Refresh failed.' : op.pending ? 'No further steps were started.' : detail,
+        verifyAccount ? '' : outcome,
+        verifyAccount ? 'Account changed or could not be verified. Reload this page before continuing.'
+          : op.refreshing ? 'Refresh failed.' : op.pending ? 'No further steps were started.' : detail,
+        error.response?.status === 401 ? 'Verify your sign-in before retrying.' : '',
         'Use Retry checks to refresh without repeating any writes.',
       ].filter(Boolean).join(' ').trim()
     } finally {
@@ -174,8 +192,21 @@ export function useManagedLink({ input, busy, refresh }) {
     })
   }
 
-  async function reload({ op, get, check }) {
+  async function reload({ op, get, check, token }) {
     op.refreshing = true
+    if (verifyAccount) {
+      const identity = token && await auth.verifyToken(token)
+      check()
+      const verified = identity?.valid === true && typeof identity.username === 'string' && identity.username.length > 0
+      if (!verified || identity.username !== store.user?.username) {
+        if (verified) {
+          expectedLink = undefined
+          outcome = ''
+        }
+        throw new ManagedLinkError('Reload this page to verify the current account.')
+      }
+      verifyAccount = false
+    }
     const status = await get(root + 'status')
     validateManagedStatus(status)
     const provider = await get('/api/auth/provider')
