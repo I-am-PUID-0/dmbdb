@@ -16,10 +16,14 @@ const snapshot = computed(() => operationalSnapshot(props.report, props.stale))
     </div>
     <p v-if="snapshot.state === 'unavailable'">A current, complete network sample is unavailable.</p>
     <p v-else-if="snapshot.state === 'warming_up'">Collecting consecutive network samples to check socket health.</p>
-    <p v-else-if="!snapshot.items.length">No socket anomalies reported in this sample.</p>
+    <p v-else-if="!snapshot.items.length && snapshot.churn_available !== false">No socket anomalies reported in this sample.</p>
+    <p v-else-if="!snapshot.items.length">No prolonged CLOSE_WAIT sockets reported in this sample.</p>
     <ul v-else>
       <li v-for="(item, index) in snapshot.items" :key="index">
-        <strong>{{ item.service }}</strong>
+        <div>
+          <strong>{{ item.service }}</strong>
+          <span v-if="item.pid" class="identity">PID {{ item.pid }} · Start ticks {{ item.start_ticks }}<template v-if="item.user !== undefined"> · UID {{ item.user }}</template></span>
+        </div>
         <div v-if="item.kind === 'close_wait'">
           <span class="count">{{ item.count }}</span> {{ item.count === 1 ? 'socket' : 'sockets' }} in CLOSE_WAIT
           <p>Oldest: {{ formatUptime(item.seconds) }}. The peer closed its side, but the application has not released the socket.</p>
@@ -34,6 +38,7 @@ const snapshot = computed(() => operationalSnapshot(props.report, props.stale))
         </button>
       </li>
     </ul>
+    <p v-if="snapshot.churn_available === false">Turnover assessment unavailable. Three consecutive complete sampling intervals must fit within 60 seconds.</p>
     <p v-if="snapshot.total > snapshot.items.length">Showing {{ snapshot.items.length }} of {{ snapshot.total }} operational signals.</p>
   </section>
 </template>
@@ -42,6 +47,7 @@ const snapshot = computed(() => operationalSnapshot(props.report, props.stale))
 .operational { grid-column: 1 / -1; }
 .operational h2 { display: flex; align-items: center; gap: .5rem; }
 .operational h2 span, .count { color: var(--dumb-signal); }
+.identity { display: block; color: var(--app-text-muted); font-size: .77rem; font-variant-numeric: tabular-nums; }
 .caption, .operational p { color: var(--app-text-muted); font-size: .82rem; }
 .operational p { margin-bottom: 0; }
 .operational ul { display: grid; gap: .7rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); margin-top: .8rem; }

@@ -632,6 +632,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await main.getByRole('heading', { name: 'Operational anomalies' }).waitFor()
     await visible('Showing 2 of 4 operational signals.')
     await visible('About 12h 0m')
+    assert.doesNotMatch(await main.innerText(), /Turnover assessment unavailable/)
     await main.getByText(/88 records removed/).waitFor()
     assert.match(await main.innerText(), /57 socket replacements in 58 s/)
     assert.match(await main.innerText(), /4 sockets in CLOSE_WAIT/)
@@ -647,7 +648,21 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await click('Show 3 more')
     assert.equal(await main.locator('.records summary').count(), 8)
     await click('Group repeats')
-    await click('View sockets for Media')
+    const waiting = { kind: 'close_wait', count: 4, seconds: 1800, service: 'Media' }
+    state.operational = { state: 'monitoring', churn_available: false, total: 2, items: [
+      { ...waiting, pid: 12, start_ticks: 150, user: 0 },
+      { ...waiting, pid: 19, start_ticks: 320, user: 1000, guest_process: 'not-for-display' },
+    ] }
+    await click('Refresh snapshot')
+    await main.getByText(/Turnover assessment unavailable/).waitFor()
+    const affected = main.locator('.operational li')
+    assert.equal(await affected.count(), 2)
+    assert.match(await affected.first().innerText(), /PID 12 · Start ticks 150 · UID 0/)
+    assert.match(await affected.last().innerText(), /PID 19 · Start ticks 320 · UID 1000/)
+    assert.match(await affected.last().innerText(), /4 sockets in CLOSE_WAIT/)
+    assert.doesNotMatch(await main.innerText(), /not-for-display|socket replacements/)
+    await fits()
+    await affected.first().getByRole('button', { name: 'View sockets for Media' }).click()
     await visible('1 observation')
     assert.equal(await main.getByLabel('Choose a service').inputValue(), 'Media')
     await click('Findings')
@@ -679,8 +694,10 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await main.getByText(/current, complete network sample is unavailable/).waitFor()
     assert.doesNotMatch(await main.innerText(), /socket replacements|CLOSE_WAIT|About 12h 0m/)
     state.failRefresh = false
+    state.operational = { ...state.operational, churn_available: true }
     await click('Refresh snapshot')
-    await visible('Showing 2 of 4 operational signals.')
+    await visible('PID 12 · Start ticks 150 · UID 0')
+    assert.doesNotMatch(await main.innerText(), /Turnover assessment unavailable/)
     await click('Settings')
     const option = main.getByRole('checkbox', { name: 'Match provider hostnames with DNS' })
     const save = async () => {

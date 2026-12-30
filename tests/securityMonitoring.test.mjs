@@ -203,6 +203,26 @@ test('operational anomalies require current typed evidence; missing data cannot 
   }
 })
 
+test('socket health distinguishes process generations and unavailable turnover from legacy coverage', () => {
+  const waiting = { service: 'Media', kind: 'close_wait', count: 4, seconds: 900 }
+  const signal = { ...waiting, pid: 12, start_ticks: 150, user: 0 }
+  const second = { ...signal, pid: 19, start_ticks: 320, user: 1000 }
+  const report = { state: 'monitoring', items: [{ ...signal, guest_process: 'not-for-display' }, second] }
+  const legacy = operationalSnapshot(report)
+  assert.deepEqual(legacy.items, [signal, second])
+  assert.equal(legacy.churn_available, undefined)
+  assert.equal(operationalSnapshot({ ...report, churn_available: true }).churn_available, true)
+  const limited = operationalSnapshot({ ...report, churn_available: false })
+  assert.equal(limited.churn_available, false)
+  assert.deepEqual(limited.items, [signal, second])
+  assert.equal(operationalSnapshot({ state: 'warming_up', churn_available: false }).churn_available, false)
+  assert.equal(operationalSnapshot({ ...report, churn_available: false }, true).churn_available, undefined)
+  for (const patch of [{ pid: 0 }, { start_ticks: '150' }, { start_ticks: null }, { pid: -1 }]) {
+    const result = operationalSnapshot({ ...report, items: [{ ...signal, ...patch }] })
+    assert.deepEqual(result.items, [waiting])
+  }
+})
+
 test('time to budget and prior pressure are separate controller measurements', () => {
   const last_pressure = { at: 1767225600, before_bytes: 105 * 1024 ** 2, after_bytes: 90 * 1024 ** 2, evicted: 125 }
   const storage = { state: 'estimating', used_bytes: 90 * 1024 ** 2, budget_bytes: 100 * 1024 ** 2,

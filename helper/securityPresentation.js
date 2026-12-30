@@ -84,7 +84,8 @@ export function incidentGroups(rows) {
 export function operationalSnapshot(report, stale) {
   const unavailable = { state: 'unavailable', items: [] }
   if (stale) return unavailable
-  if (report?.state === 'warming_up') return { state: 'warming_up', items: [] }
+  const coverage = typeof report?.churn_available === 'boolean' ? { churn_available: report.churn_available } : {}
+  if (report?.state === 'warming_up') return { state: 'warming_up', items: [], ...coverage }
   if (report?.state !== 'monitoring' || !Array.isArray(report.items)) return unavailable
   const items = []
   for (const item of report.items) {
@@ -92,12 +93,18 @@ export function operationalSnapshot(report, stale) {
       || typeof item.service !== 'string' || !item.service.trim()
       || !Number.isSafeInteger(item.count) || item.count <= 0
       || !Number.isSafeInteger(item.seconds) || item.seconds <= 0) return unavailable
-    const { service, kind, count, seconds } = item
-    items.push({ service, kind, count, seconds })
+    const { service, kind, count, seconds, pid, start_ticks, user } = item
+    const signal = { service, kind, count, seconds }
+    // A PID alone is not a process generation. Never infer it from a later inventory.
+    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(start_ticks) && start_ticks > 0) {
+      Object.assign(signal, { pid, start_ticks })
+      if (Number.isSafeInteger(user) && user >= 0) signal.user = user
+    }
+    items.push(signal)
   }
   const total = report.total ?? items.length
   if (!Number.isSafeInteger(total) || total < items.length || (total > 0 && !items.length)) return unavailable
-  return { state: 'monitoring', items, total }
+  return { state: 'monitoring', items, total, ...coverage }
 }
 
 export function shareOf(part, whole) {
