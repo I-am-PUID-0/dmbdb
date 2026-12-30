@@ -124,7 +124,7 @@ const inheritance = new Map([
 const origins = new Map([
   ['controller_child', { label: 'Controller child', detail: 'The process is a controller child. No verified service or task was matched.' }],
   ['controller_descendant', { label: 'Controller descendant', detail: 'The observed ancestry leads to the controller. No verified service or task was matched.' }],
-  ['external_candidate', { label: 'Possible external launch', detail: 'The parent was not visible. This does not identify the operator or prove a maintenance task.' }],
+  ['external_candidate', { label: 'Possible external launch', detail: 'A parent in the process chain was not visible at the Docker boundary. This does not identify the operator or prove a maintenance task.' }],
   ['unknown', { label: 'Unverified origin', detail: 'The process could not be linked to a verified service or task.' }],
 ])
 

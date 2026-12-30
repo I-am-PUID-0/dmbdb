@@ -182,6 +182,7 @@ test('FFprobe and launch evidence explain observations without guessing or renam
     assert.ok(note.label)
     assert.deepEqual(recordNotes({ launch_origin }, 'network'), [note])
     assert.match(note.detail, /not|No verified/)
+    if (launch_origin === 'external_candidate') assert.match(note.detail, /process chain/)
   }
   for (const patch of [{ ...listener, ffprobe_match: 'previous_sample' }, { ...listener, ffprobe_match: 'next_sample', ffprobe_at: -1 },
     { ...listener, managed_socket: false, ffprobe_match: 'same_sample' }, { ...listener, direction: 'outbound', ffprobe_match: 'same_sample' },
