@@ -76,7 +76,7 @@ window.loadShelf = async () => {
     headers: { RSC: '1', Accept: 'text/x-component' },
   });
   history.pushState({}, '', '/audiobookshelf/library/example');
-  return [chunk.client, await response.text(), getComputedStyle(document.body).color];
+  return [chunk.client, response.status, response.headers.get('content-type'), await response.text(), getComputedStyle(document.body).color];
 };`
 
 for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]) {
@@ -98,21 +98,29 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         ? path.slice('/audiobookshelf'.length) : path
       let body = ''
       for await (const chunk of req) body += chunk
-      requests.push({ service, path, body, method: req.method, authorization: req.headers.authorization, range: req.headers.range })
+      requests.push({ service, path, body, method: req.method, rsc: req.headers.rsc, authorization: req.headers.authorization, range: req.headers.range })
       assert.equal(req.headers['x-dumb-ui-service'], undefined)
-      if (req.method === 'GET' && ['/login', '/library/example'].includes(applicationPath)) {
+      // Match the literal upstream path, not the v2 alias-normalized path.
+      // A dropped native base or a stale tab cookie must not reach a Next fixture.
+      const shelfGet = service === 'audiobookshelf' && req.method === 'GET'
+      if (shelfGet && ['/audiobookshelf/login', '/audiobookshelf/library/example'].includes(path)
+        && !req.headers.rsc && req.headers.accept?.includes('text/html')) {
         res.setHeader('content-type', 'text/html')
         res.end(nextHtml)
-      } else if (applicationPath === '/_next/static/style.css') {
+      } else if (shelfGet && path === '/audiobookshelf/_next/static/style.css') {
+        res.setHeader('cache-control', 'no-store')
         res.setHeader('content-type', 'text/css')
         res.end('body { color: rgb(12, 34, 56); }')
-      } else if (applicationPath === '/_next/static/chunks/start.js' || applicationPath === '/_next/static/chunks/library.js') {
+      } else if (shelfGet && ['/audiobookshelf/_next/static/chunks/start.js', '/audiobookshelf/_next/static/chunks/library.js'].includes(path)) {
+        res.setHeader('cache-control', 'no-store')
         res.setHeader('content-type', 'text/javascript')
-        res.end(applicationPath.endsWith('/start.js') ? nextEntry : "export const client = 'next'")
-      } else if (applicationPath === '/library/example?_rsc=fixture' && req.headers.rsc === '1') {
+        res.end(path.endsWith('/start.js') ? nextEntry : "export const client = 'next'")
+      } else if (shelfGet && path === '/audiobookshelf/library/example?_rsc=fixture'
+        && req.headers.rsc === '1' && req.headers.accept === 'text/x-component') {
         res.setHeader('content-type', 'text/x-component')
         res.end(service)
-      } else if (applicationPath === '/login') {
+      } else if (req.method === 'POST' && ((service === 'audiobookshelf' && path === '/audiobookshelf/login')
+        || (service === 'radarr' && path === '/login'))) {
         res.end(JSON.stringify({ service, token: 'fixture-token' }))
       } else if (applicationPath === '/api/libraries') {
         res.end(JSON.stringify({ service, libraries: ['Audiobooks'] }))
@@ -121,9 +129,12 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       } else if (applicationPath === '/api/items/book/file') {
         res.writeHead(206, { 'content-type': 'audio/mpeg', 'content-range': 'bytes 0-3/8', 'accept-ranges': 'bytes' })
         res.end('book')
-      } else {
+      } else if (req.method === 'GET' && ((service === 'audiobookshelf' && ['/audiobookshelf/', '/audiobookshelf/library'].includes(path))
+        || (service === 'radarr' && ['/', '/library'].includes(path)))) {
         res.setHeader('content-type', 'text/html')
         res.end(service === 'audiobookshelf' ? fixtureHtml : fixtureHtml.replace('data-base="/audiobookshelf"', 'data-base=""'))
+      } else {
+        res.writeHead(404).end()
       }
     })
     const websocketServer = new WebSocketServer({ noServer: true })
@@ -204,14 +215,22 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await books.waitForFunction(() => typeof window.signIn === 'function')
       assert.equal((await books.evaluate(() => window.signIn())).service, 'audiobookshelf')
 
-      await books.goto(origin + '/ui/audiobookshelf/audiobookshelf/login')
       for (const route of ['/audiobookshelf/login', '/audiobookshelf/library/example']) {
+        const before = requests.length
+        if (route === '/audiobookshelf/login') await books.goto(origin + '/ui/audiobookshelf' + route)
+        else await Promise.all([books.waitForNavigation(), books.evaluate(() => location.reload())])
         await books.waitForFunction(() => typeof window.loadShelf === 'function')
         assert.equal(await books.evaluate(() => window.initialRouterPath), route)
-        assert.deepEqual(await books.evaluate(() => window.loadShelf()), ['next', 'audiobookshelf', 'rgb(12, 34, 56)'])
-        if (route.endsWith('/login')) await Promise.all([books.waitForNavigation(), books.evaluate(() => location.reload())])
+        assert.deepEqual(await books.evaluate(() => window.loadShelf()), ['next', 200, 'text/x-component', 'audiobookshelf', 'rgb(12, 34, 56)'])
+        const observed = requests.slice(before)
+        assert.ok(observed.every(row => row.service === 'audiobookshelf' && row.method === 'GET'))
+        assert.deepEqual(observed.map(row => row.path).sort(), [
+          route, '/audiobookshelf/_next/static/style.css', '/audiobookshelf/_next/static/chunks/start.js',
+          '/audiobookshelf/_next/static/chunks/library.js', '/audiobookshelf/library/example?_rsc=fixture',
+        ].sort())
+        assert.deepEqual(observed.filter(row => row.rsc === '1').map(row => row.path), ['/audiobookshelf/library/example?_rsc=fixture'])
       }
-      assert.equal(requests.some(row => row.path.includes('/_next/') && (row.service !== 'audiobookshelf' || !row.path.startsWith('/audiobookshelf/_next/'))), false)
+      assert.equal((await other.evaluate(() => window.signIn())).service, 'radarr')
       const mainApi = await context.request.get(origin + '/api/process/processes')
       assert.deepEqual(await mainApi.json(), { service: 'dumb', path: '/process/processes' })
       const login = requests.find(request => request.service === 'audiobookshelf' && request.path === '/audiobookshelf/login')
