@@ -216,7 +216,7 @@ export const useOnboardingStore = defineStore('onboarding', {
       for (const o of state.optionalServices) {
         const key = typeof o === 'string' ? o : o.key
         const opt = optMeta.find(m => m.key === key)
-        if (!opt) continue
+        if (!opt || (key === 'chaptarr' && this.chaptarrSetup.reviewUnavailable)) continue
         const optOpts = opt.service_options || {}
         if (Object.keys(optOpts).length > 0) {
           list.push(key)
@@ -259,7 +259,7 @@ export const useOnboardingStore = defineStore('onboarding', {
 
     reviewPayload(state) {
       const optionalKeys = state.optionalServices.map(o => typeof o === 'string' ? o : o.key)
-        .filter(key => key !== 'chaptarr' || !this.chaptarrSetup.needsChoice)
+        .filter(key => key !== 'chaptarr' || (!this.chaptarrSetup.reviewUnavailable && !this.chaptarrSetup.needsChoice))
       const optionalServiceOptions = {}
       for (const [fullKey, opts] of Object.entries(state._userServiceOptions)) {
         if (!opts || Object.keys(opts).length === 0) continue
@@ -417,6 +417,17 @@ export const useOnboardingStore = defineStore('onboarding', {
       this.failedStepId = ''
       try {
         if (this.currentWizardStep?.id === 'companions' || (this.instanceTarget && this.step === 1)) await this.loadMetadata()
+        if (this.currentWizardStep?.id === 'companions' && this.chaptarrSetup.choices.length) {
+          // The earlier inventory probes are advisory. Never infer a new book
+          // install from a failed read and silently replace a saved route.
+          const config = await useService().configService.getConfig().catch(() => null)
+          if (!config || typeof config !== 'object' || Array.isArray(config)
+            || ('chaptarr' in config && typeof config.chaptarr?.enabled !== 'boolean')) {
+            this.navigationError = 'DUMB could not confirm the current Chaptarr configuration. Retry Next or deselect Chaptarr.'
+            return
+          }
+          this._Config = config
+        }
         if (this.step < this.wizardSteps.length) this.step++
       } catch (error) {
         this.failedStepId = this.currentWizardStep?.id || ''
@@ -729,7 +740,7 @@ export const useOnboardingStore = defineStore('onboarding', {
     },
 
     async submit() {
-      if (this.chaptarrDecisionRequired || this.kometaError || this.targetError || this.submitting || (!this.coreServices.length && !this.optionalServices.length)) return
+      if (this.chaptarrDecisionRequired || this.kometaError || this.targetError || this.submitting || (!this.coreServices.length && !this.reviewPayload.optional_services.length)) return
       this.failedStepId = ''
       this.submitting = true
       try {

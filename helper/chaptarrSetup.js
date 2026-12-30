@@ -66,7 +66,10 @@ export function bookSetup(state) {
   const selected = choices.find(choice => choice.available && choice.value === edits.core_service)
   const fields = bookFields.filter(field => field.key in defaults)
   const options = existing ? {} : Object.fromEntries(Object.entries(edits).filter(([key]) => !isBookOption(key) && key in defaults))
-  const needsChoice = !!existing && (!choices.length || (!selected && edits.core_service !== ''))
+  // If support disappears, there is no selector to answer. Omit this
+  // existing service entirely rather than blocking unrelated setup.
+  const reviewUnavailable = !!existing && !choices.length
+  const needsChoice = !!existing && !reviewUnavailable && !selected && edits.core_service !== ''
   if (choices.length && !needsChoice) options.core_service = selected?.value || ''
   if (selected) {
     for (const { key, toggle } of fields) {
@@ -83,7 +86,7 @@ export function bookSetup(state) {
     : options
   const savedLabel = choices.find(choice => choice.value === existing?.core_service)?.label
     || (existing?.core_service ? 'Unavailable core service' : 'Manual configuration')
-  return { choices, fields, selected, options, submission, needsChoice, existing: !!existing, savedLabel, error: selected ? connectionError(options) : '' }
+  return { choices, fields, selected, options, submission, needsChoice, reviewUnavailable, existing: !!existing, savedLabel, error: selected ? connectionError(options) : '' }
 }
 
 // Revoke hidden connection inputs without changing another app's credentials,

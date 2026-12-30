@@ -199,6 +199,24 @@ test('existing Chaptarr requires an explicit decision and submits no unedited se
   assert.deepEqual(store.reviewPayload.optional_service_options.chaptarr, { core_service: '' })
 })
 
+test('lost connection metadata cannot trap an existing Chaptarr review or replay a draft', () => {
+  const store = bookStore()
+  store._Config.chaptarr = { enabled: true, core_service: 'decypharr' }
+  assert.equal(store.chaptarrDecisionRequired, true)
+  store.setUserServiceOptions('chaptarr', { core_service: 'decypharr', use_audiobookshelf: true })
+  store.arrangementValues = { 'chaptarr::audiobookshelf_api_key': 'fixture' }
+  delete store._optionalMeta[0].service_option_choices
+  assert.equal(store.chaptarrDecisionRequired, false)
+  assert.equal(store.servicesMetaWithOptions.includes('chaptarr'), false)
+  assert.deepEqual(store.setupPayload.optional_services, [])
+  assert.deepEqual(store.setupPayload.optional_service_options, {})
+  assert.deepEqual(store.setupPayload.arrangement.values, {})
+  assert.deepEqual(store.setupPayload.core_services.map(core => core.name), ['decypharr', 'infinidysk'])
+  store._optionalMeta = []
+  assert.equal(store.chaptarrDecisionRequired, false)
+  assert.deepEqual(store.setupPayload.optional_services, [])
+})
+
 test('Prowlarr-only setup keeps an eligible existing target but never forwards stale book credentials', () => {
   const store = makeStore(false)
   store._Config = { chaptarr: { enabled: true, core_service: 'decypharr', use_prowlarr: true } }

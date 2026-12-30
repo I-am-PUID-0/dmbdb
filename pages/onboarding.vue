@@ -130,7 +130,7 @@ const nextBlocked = computed(() => (
   || !aioStreamsBaseUrlValid.value || !aioStreamsAdminCredentialsValid.value
 ))
 const startBlocked = computed(() => submitting.value || store.chaptarrDecisionRequired || store.kometaError || store.targetError
-  || (!coreServices.value.length && !store.optionalServices.length)
+  || (!coreServices.value.length && !store.reviewPayload.optional_services.length)
   || (!supportsOptionalOnly.value && !coreServices.value.length)
   || (store._capabilities?.setup_arrangements === true && (
     setup.loading || !setup.plan || setup.planSignature !== JSON.stringify(store.setupPayload)

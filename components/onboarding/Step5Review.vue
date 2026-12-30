@@ -89,6 +89,9 @@ onMounted(async () => { if (supported.value) await store.previewSetupChoices() }
       <p v-for="service in reviewPayload.optional_services || []" :key="typeof service === 'string' ? service : service.key">{{ typeof service === 'string' ? service : service.key }}</p>
       <p class="text-sm text-[var(--app-text-muted)]">This DUMB version starts the selected apps. Follow the app guides to finish their connections afterward.</p>
     </section>
+    <p v-if="store.chaptarrSetup.reviewUnavailable && store.optionalServices.some(item => (item?.key || item) === 'chaptarr')" role="status">
+      Chaptarr connection review is unavailable on this backend. Your existing Chaptarr setup is not included in this plan.
+    </p>
     <aside v-if="optionalSelected('chaptarr') && store.chaptarrSetup.choices.length"
       class="dumb-panel dumb-panel--quiet space-y-2 rounded-lg border border-[var(--app-border)] p-4 text-sm">
       <h3 class="font-semibold">Chaptarr connections</h3>

@@ -191,6 +191,32 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
     }
   })
 
+  test(name + ': a failed inventory cannot overwrite a saved Chaptarr route with the new-install default', { timeout: 90000 }, async () => {
+    const input = makeInput()
+    input.coreServices = []
+    input.configUnavailable = true
+    input.config = { chaptarr: { enabled: true, core_service: 'decypharr' }, decypharr: { enabled: true } }
+    input.optionalServices = ['chaptarr']
+    input.optionalCatalog = [{
+      key: 'chaptarr', name: 'Chaptarr', service_options: { core_service: '' },
+      service_option_choices: { core_service: [{ value: 'decypharr', label: 'Decypharr' }] },
+    }]
+    const { browser, page } = await open(browserType, input)
+    try {
+      await page.evaluate(() => setupWizard.jump('companions'))
+      await page.getByText('Chaptarr starts in manual mode').waitFor()
+      const next = page.getByRole('button', { name: 'Next', exact: true })
+      await next.click()
+      await page.getByText('DUMB could not confirm the current Chaptarr configuration', { exact: false }).waitFor()
+      assert.equal((await snapshot(page)).requests.some(row => ['plan', 'start', 'legacy-start'].includes(row.method)), false)
+      await page.evaluate(() => { window.__setupWizardInput.configUnavailable = false })
+      await next.click()
+      assert.equal(await page.getByRole('combobox', { name: 'Chaptarr core service' }).inputValue(), 'choose')
+      assert.equal(await next.isDisabled(), true)
+      assert.deepEqual((await snapshot(page)).payload.optional_service_options, {})
+    } finally { await browser.close() }
+  })
+
   test(name + ': native setup hands admitted FUSE choices to the guarded wizard without starting services', { timeout: 90000 }, async () => {
     const input = nativeInput()
     const { browser, page, errors } = await open(browserType, input)
