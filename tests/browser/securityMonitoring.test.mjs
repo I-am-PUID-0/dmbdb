@@ -603,7 +603,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     }))
     state = {
       supported: true, available: true, calls: [], settings: { ...presets.standard, provider_dns: false },
-      installation: 'fixture-monitor', revision: 'a', findings: rows.slice(0, 8), records: rows,
+      installation: 'fixture-monitor', revision: 'a', findings: rows.slice(0, 8), records: rows, legacyBudget: true,
       counts: { critical: 0, high: 52, medium: 0, low: 0, info: 0 },
       storage: { state: 'estimating', used_bytes: 90 * 1024 ** 2, budget_bytes: 100 * 1024 ** 2,
         history_days: 7, growth_bytes_per_day: 20 * 1024 ** 2, estimated_days: 5, measured_seconds: 7200, seconds_to_budget: 43200,
@@ -721,7 +721,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await option.check()
     await click('Minimal')
     await option.waitFor({ state: 'hidden' })
-    assert.deepEqual(await save(), { profile: 'minimal', provider_dns: false, max_mb: 150 })
+    assert.deepEqual(await save(), { profile: 'minimal', provider_dns: false })
     state.operational = { state: 'warming_up', items: [] }
     await click('Refresh snapshot')
     await click('Overview')
@@ -947,7 +947,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.deepEqual(unexpected, [])
   })
 
-  test(name + ': legacy Disabled carries an old preset without forcing a budget override', { timeout: 90000 }, async t => {
+  test(name + ': legacy preset saves omit inherited budgets from Custom and Disabled', { timeout: 90000 }, async t => {
     state = {
       supported: true, available: true, calls: [], installation: 'fixture-monitor', revision: 'a',
       settings: { ...presets.standard }, legacyBudget: true,
@@ -998,14 +998,33 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.equal(await budget.inputValue(), '768')
     await click('Custom')
     assert.equal((await save()).max_mb, 768)
+    // An older controller accepts that amount only on Custom. Switching
+    // presets must preview the real reduction before a profile-only PUT.
+    await click('Standard')
+    assert.deepEqual(await save(), { profile: 'standard' })
+    assert.equal(state.settings.max_mb, 150)
+    await click('Custom')
+    await budget.fill('768')
+    assert.equal((await save()).max_mb, 768)
+    await click('Standard')
+    assert.equal(await budget.inputValue(), '150')
+    await main.getByText(/Reducing the saved budget from 768 MiB/).waitFor()
+    await click('Custom')
+    assert.equal(await budget.inputValue(), '768')
     await click('Disabled')
     assert.deepEqual(await save(), { profile: 'disabled' })
+    assert.equal(state.settings.max_mb, 768)
     await click('Enhanced')
+    assert.equal(await budget.inputValue(), '500')
+    await main.getByText(/Reducing the saved budget from 768 MiB/).waitFor()
+    await click('Custom')
     assert.equal(await budget.inputValue(), '768')
+    await click('Enhanced')
+    assert.deepEqual(await save(), { profile: 'enhanced' })
+    assert.equal(state.settings.max_mb, 500)
 
     // The same numeric budget can be an intentional override on a modern
     // controller. Do not infer a legacy preset from it when support is known.
-    await click('Discard changes')
     state.legacyBudget = false
     state.storage = { minimum_budget_mb: 1 }
     await click('Refresh snapshot')
@@ -1023,7 +1042,7 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
   test(name + ': LXC monitoring needs consent, preserves it across active profiles and permits fallback opt-out', { timeout: 90000 }, async t => {
     state = {
       supported: true, available: true, calls: [], installation: 'fixture-monitor', revision: 'a',
-      lxcAvailable: true, settings: { ...disabled, lxc_guest: false },
+      lxcAvailable: true, settings: { ...disabled, lxc_guest: false }, legacyBudget: true,
     }
     const browser = await engine.launch()
     t.after(() => browser.close())
@@ -1070,13 +1089,13 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.equal(await button('Save settings').isDisabled(), true)
     await option.uncheck()
     assert.equal(await option.isDisabled(), true)
-    assert.deepEqual(await save(), { profile: 'minimal', lxc_guest: false, max_mb: 150 })
+    assert.deepEqual(await save(), { profile: 'minimal', lxc_guest: false })
     await option.waitFor({ state: 'hidden' })
 
     state.lxcAvailable = true
     await button('Refresh snapshot').click()
     await option.check()
-    assert.deepEqual(await save(), { profile: 'minimal', lxc_guest: true, max_mb: 150 })
+    assert.deepEqual(await save(), { profile: 'minimal', lxc_guest: true })
     await button('Disabled').click()
     assert.equal(await option.count(), 0)
     assert.deepEqual(await save(), { profile: 'disabled', lxc_guest: false })
