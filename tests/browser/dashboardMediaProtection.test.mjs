@@ -76,13 +76,15 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
         major_update_available: true, major_update_version: 'v2.0.0',
       }
       await page.evaluate(offer => dashboardProtectionFixture.setOffers({
-        'Provider A': offer, 'Provider B': { ...offer, available_version: 'v1.1.0' },
+        'Provider A': { ...offer, major_update_version: null }, 'Provider B': { ...offer, available_version: 'v1.1.0' },
       }), major)
       await page.getByRole('button', { name: 'Check all' }).click()
       await page.getByText(/2 major updates require individual review/).waitFor()
       const a = row(page, 'Provider A')
       const b = row(page, 'Provider B')
       assert.equal(await a.getByRole('checkbox').isDisabled(), true)
+      await a.getByText(/Major version unverified/).waitFor()
+      assert.doesNotMatch(await a.innerText(), /v2\.0\.0/)
       assert.equal(await b.getByRole('checkbox').isChecked(), true)
       await b.getByText(/Only v1.1.0 can be selected/).waitFor()
       await page.getByRole('button', { name: 'Select available' }).click()

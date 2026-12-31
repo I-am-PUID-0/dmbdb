@@ -3,7 +3,7 @@ import { defineAsyncComponent, nextTick } from 'vue'
 import { useConfigStore } from '~/stores/config.js'
 import { useUiStore } from '~/stores/ui.js'
 import { useStatusStore } from '~/stores/status.js'
-import { majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
+import { hasMajorUpdate, majorUpdateNeedsCheck, majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
 import { cardProtection } from '~/helper/cardPolicies.js'
 import { useGeekMetricsStore } from '~/stores/geekMetrics.js'
 import { useAuthStore } from '~/stores/auth.js'
@@ -191,7 +191,7 @@ const updateRowsByProcessName = computed(() => new Map(
   dashboardUpdateRows.value.map((row) => [row.process_name, row])
 ))
 const availableUpdateNames = computed(() => dashboardInstallableNames(dashboardUpdateRows.value))
-const majorUpdateCount = computed(() => dashboardUpdateRows.value.filter(row => majorUpdateVersion(row.update_status)).length)
+const majorUpdateCount = computed(() => dashboardUpdateRows.value.filter(row => hasMajorUpdate(row.update_status)).length)
 const availableUpdateCount = computed(() => dashboardAvailableUpdateCount(dashboardUpdateRows.value))
 const selectedInstallableNames = computed(() => {
   const available = new Set(availableUpdateNames.value)
@@ -347,7 +347,7 @@ const cleanupInstallCache = async () => {
   }
 }
 
-const updateStatusClass = (row) => majorUpdateVersion(row.update_status) && row.operation === 'idle'
+const updateStatusClass = (row) => hasMajorUpdate(row.update_status) && row.operation === 'idle'
   ? 'border-amber-500/50 bg-amber-500/10'
   : ({
   update_available: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
@@ -1556,7 +1556,7 @@ onUnmounted(() => {
                 :disabled="dashboardUpdateBusy || !dashboardUpdateCanInstall(row)"
                 :aria-label="'Select update for ' + row.process_name"
                 class="mt-1 size-4 accent-emerald-500 md:mt-0"
-                :title="majorUpdateVersion(row.update_status) && !dashboardUpdateCanInstall(row)
+                :title="hasMajorUpdate(row.update_status) && !dashboardUpdateCanInstall(row)
                   ? 'Review this major update on the service page.'
                   : dashboardUpdateStatus(row) === 'blocked' ? 'Review the saved source target on this service page.' : 'Select this update.'"
               />
@@ -1569,11 +1569,14 @@ onUnmounted(() => {
                 </div>
                 <div class="mt-1 text-xs text-slate-400">
                   Current: {{ row.update_status?.current_version || row.current_version || 'unknown' }}
-                  <template v-if="row.update_status?.available_version && (!majorUpdateVersion(row.update_status) || dashboardUpdateCanInstall(row))">
+                  <template v-if="row.update_status?.available_version && (!hasMajorUpdate(row.update_status) || dashboardUpdateCanInstall(row))">
                     · Available: <span class="text-slate-200">{{ row.update_status.available_version }}</span>
                   </template>
                 </div>
-                <div v-if="majorUpdateVersion(row.update_status)" class="mt-1 break-words text-xs" style="color: var(--app-text)">
+                <div v-if="majorUpdateNeedsCheck(row.update_status)" class="mt-1 text-xs" role="status">
+                  Major version unverified. Check for updates again before installing.
+                </div>
+                <div v-else-if="majorUpdateVersion(row.update_status)" class="mt-1 break-words text-xs" style="color: var(--app-text)">
                   <strong>Major: {{ majorUpdateVersion(row.update_status) }}</strong> · May include breaking changes. Review release notes and back up first.
                   <span v-if="sameMajorAlternative(row.update_status)">
                     <template v-if="dashboardUpdateCanInstall(row)">Only {{ row.update_status.available_version }} can be selected here.</template>
@@ -1612,7 +1615,7 @@ onUnmounted(() => {
                 </div>
               </div>
               <NuxtLink
-                :to="{ name: 'services-serviceId', params: { serviceId: row.process_name }, query: majorUpdateVersion(row.update_status) ? { utility: 'updates' } : {} }"
+                :to="{ name: 'services-serviceId', params: { serviceId: row.process_name }, query: hasMajorUpdate(row.update_status) ? { utility: 'updates' } : {} }"
                 class="col-start-2 text-xs text-sky-300 hover:text-sky-200 md:col-start-auto"
                 @click="updatesPanelOpen = false"
               >

@@ -199,7 +199,8 @@ test('major offers stay out of bulk installation even after deferral; eligible p
     { process_name: 'Malformed target', update_status: { ...major, major_update_version: null } },
     { process_name: 'Legacy backend', update_status: { status: 'update_available', available_version: '2.0.0' } },
   ]
-  assert.equal(dashboardAvailableUpdateCount(rows), 5)
+  assert.equal(dashboardAvailableUpdateCount(rows), 6)
+  assert.equal(formatDashboardUpdateStatus(rows[4]), 'Major update · check again')
   assert.equal(dashboardAvailableUpdateCount([rows[2]]), 1)
   assert.equal(dashboardAvailableUpdateCount(null), 0)
   assert.deepEqual(dashboardInstallableNames(rows), ['Eligible patch', 'Legacy backend'])

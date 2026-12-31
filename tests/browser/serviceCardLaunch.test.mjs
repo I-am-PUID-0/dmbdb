@@ -108,9 +108,14 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
         major_update_available: true, major_update_version: 'v2.0.0',
       }))
       await page.getByRole('button', { name: 'Review major update v2.0.0 for Sonarr Series' }).click()
+      await page.evaluate(() => cardLaunchFixture.setOffer({
+        status: 'update_available', current_version: '1.2.0', available_version: 'v2.0.0', major_update_available: true,
+      }))
+      await page.getByRole('button', { name: 'Recheck major update for Sonarr Series' }).click()
       const state = await snapshot(page)
       assert.deepEqual(state.updates, [])
-      assert.deepEqual(state.routes, [{ name: 'services-serviceId', params: { serviceId: 'Sonarr Series' }, query: { utility: 'updates' } }])
+      const review = { name: 'services-serviceId', params: { serviceId: 'Sonarr Series' }, query: { utility: 'updates' } }
+      assert.deepEqual(state.routes, [review, review])
       assert.deepEqual(errors, [])
     } finally { await browser.close() }
   })

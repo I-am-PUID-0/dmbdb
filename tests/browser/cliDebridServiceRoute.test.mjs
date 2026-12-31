@@ -152,6 +152,34 @@ async function open(page, input) {
 }
 
 for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]) {
+  test(`${name}: an unverified major cannot install or reuse a contradictory conflict`, { timeout: 30000 }, async () => {
+    const browser = await browserType.launch()
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.0.0', available_version: '2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, supports_manual_update: true, update_status: { ...offer, major_update_version: null } }],
+        checks: [offer, offer],
+        installs: [
+          { conflict: { ...offer, reason: 'major_update_confirmation_required', major_update_available: false } },
+          { conflict: { ...offer, reason: 'major_update_target_changed', available_version: '2.0.1' } },
+        ],
+      })
+      page.on('dialog', dialog => dialog.accept())
+      await page.getByText(/Major version unverified/).waitFor()
+      assert.equal(await page.getByRole('button', { name: /Install update|Review major update/ }).count(), 0)
+      for (let i = 0; i < 2; i++) {
+        await page.getByRole('button', { name: /Check for updates/ }).click()
+        await page.getByRole('button', { name: /Review major update/ }).click()
+        await page.getByText(/Check for updates again before installing/).waitFor()
+        assert.equal(await page.getByRole('button', { name: /Review major update/ }).count(), 0)
+      }
+      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').length), 2)
+    } finally { await browser.close() }
+  })
+
   test(`${name}: major update review binds consent to one version and never retries a changed target`, { timeout: 60000 }, async () => {
     const browser = await browserType.launch({ headless: true })
     try {
@@ -167,7 +195,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
           { status: 'no_update', current_version: 'v2.0.1' },
         ],
         installs: [
-          { conflict: { reason: 'major_update_target_changed', current_version: '1.2.0', major_update_version: 'v2.0.1', message: 'Target changed. Review again.' } },
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.2.0', available_version: 'v2.0.1', major_update_available: true, major_update_version: 'v2.0.1', message: 'Target changed. Review again.' } },
           { status: 'updated', current_version: 'v2.0.1' },
         ],
       })
@@ -219,7 +247,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         checks: [{ status: 'no_update', current_version: 'v2.1.0' }],
         installs: [
           { status: 'protection_required', media_protection: { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] } },
-          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0', message: 'Target changed.' } },
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', available_version: 'v2.1.0', major_update_available: true, major_update_version: 'v2.1.0', message: 'Target changed.' } },
           { status: 'updated', current_version: 'v2.1.0' },
         ],
       })
@@ -269,7 +297,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         checks: [{ status: 'no_update', current_version: 'v2.1.0' }],
         installs: [
           deferred,
-          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0' } },
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', available_version: 'v2.1.0', major_update_available: true, major_update_version: 'v2.1.0' } },
           deferred,
           { status: 'updated', current_version: 'v2.1.0' },
         ],
@@ -306,7 +334,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       page.setDefaultTimeout(10000)
       const offer = { status: 'update_available', current_version: '1.0.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
       const busy = { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] }
-      const conflict = { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0' }
+      const conflict = { reason: 'major_update_target_changed', current_version: '1.0.0', available_version: 'v2.1.0', major_update_available: true, major_update_version: 'v2.1.0' }
       await open(page, {
         route: 'Example', query: { utility: 'updates' },
         capabilities: { major_update_confirmation: true, media_library_protection: true },
@@ -362,7 +390,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         inventory: [{ process_name: 'Example', config_key: 'example', config: { release_version_enabled: true, release_version: 'v3.0.1' }, enabled: true, supports_manual_update: true, update_status: offer }],
         checks: [offer, { status: 'no_update', current_version: 'v3.0.1' }],
         installs: [
-          { conflict: { reason: 'major_update_confirmation_required', current_version: '2.39.0', major_update_version: 'v4.0.0', message: 'Confirm the override.' } },
+          { conflict: { reason: 'major_update_confirmation_required', current_version: '2.39.0', available_version: 'v4.0.0', major_update_available: true, major_update_version: 'v4.0.0', message: 'Confirm the override.' } },
           { conflict: { reason: 'major_update_target_changed', message: 'Recheck this source.' } },
           { status: 'updated', current_version: 'v3.0.1' },
         ],

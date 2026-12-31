@@ -1,4 +1,4 @@
-import { majorUpdateVersion, sameMajorAlternative } from './updateNotices.js'
+import { hasMajorUpdate, majorUpdateNeedsCheck, majorUpdateVersion, sameMajorAlternative } from './updateNotices.js'
 
 const normalizeName = (value) => String(value || '')
   .toLowerCase()
@@ -392,7 +392,7 @@ export const dashboardUpdateStatus = (row) => String(
 // same-major patch must not turn the advisory into a second service.
 export const dashboardAvailableUpdateCount = rows => (
   (Array.isArray(rows) ? rows : [])
-    .filter(row => dashboardUpdateCanInstall(row) || majorUpdateVersion(row?.update_status)).length
+    .filter(row => dashboardUpdateCanInstall(row) || hasMajorUpdate(row?.update_status)).length
 )
 
 export const dashboardInstallableNames = (rows) => (
@@ -446,7 +446,8 @@ export const formatDashboardUpdateStatus = (row) => {
   if (row?.operation === 'error') return 'Error'
   if (row?.operation === 'deferred') return row?.update_status?.reason === 'consent_changed' ? 'Review needed · deferred' : 'Protected · deferred'
   if (dashboardUpdateStatus(row) === 'blocked' && row?.update_status?.reason === 'backend_hold') return 'Recovery hold'
-  if (majorUpdateVersion(row?.update_status)) return 'Major update available'
+  if (majorUpdateNeedsCheck(row?.update_status)) return 'Major update · check again'
+  if (hasMajorUpdate(row?.update_status)) return 'Major update available'
   return {
     not_checked: 'Not checked',
     update_available: 'Update available',

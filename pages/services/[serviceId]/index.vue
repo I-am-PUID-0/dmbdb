@@ -49,7 +49,7 @@ import {
   configuredSourceTargetInstalled,
   resolveConfiguredSourceTarget,
 } from '~/helper/configuredSourceTarget.js'
-import { majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
+import { majorConfirmationVersion, majorUpdateNeedsCheck, majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
 import { normalizeReleaseSelection } from '~/helper/sourceSelection.js'
 import {
   normalizeRuntimeLogLevelState,
@@ -1654,15 +1654,16 @@ const updateNextCheckDisplay = computed(() => {
 const updateStatusLabel = computed(() => updateStatus.value?.status || 'unknown')
 const isMajorConflict = status => ['major_update_confirmation_required', 'major_update_target_changed'].includes(status?.reason)
 const majorVersion = computed(() => isMajorConflict(updateStatus.value) ? '' : majorUpdateVersion(updateStatus.value))
+const majorUnverified = computed(() => majorUpdateNeedsCheck(updateStatus.value))
 const majorHeld = computed(() => updateStatus.value?.reason === 'major_update_requires_selection' || sameMajorAlternative(updateStatus.value))
 // An override can resolve a different release than the saved source. A 409
 // supplies a review offer, never authorization to retry an installation.
 const majorChallenge = ref(null)
 // Only the original, still-current action can review this response. Cached
 // conflicts carry no action identity or consent, so require a fresh check.
-const canReviewAction = (allowOverride, target = null) => majorChallenge.value
+const canReviewAction = (allowOverride, target = null) => !majorUnverified.value && (majorChallenge.value
   ? majorChallenge.value.allowOverride === allowOverride && majorChallenge.value.target === target
-  : !isMajorConflict(updateStatus.value)
+  : !isMajorConflict(updateStatus.value))
 const majorRecheckRequired = computed(() => isMajorConflict(updateStatus.value) && !majorChallenge.value)
 let reviewGeneration = 0
 const resetMajorReview = () => {
@@ -2630,7 +2631,7 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
     const detail = payload?.detail
     if (error?.response?.status === 409 && isMajorConflict(detail)) {
       if (staleResponse()) return
-      const version = majorUpdateVersion({ ...detail, major_update_available: true })
+      const version = majorConfirmationVersion(detail)
       // Replace any previous install offer or protection_required result.
       // Never persist protection overrides, an action choice, or stale targets.
       setServiceUpdateOperation(processName, {
@@ -2681,10 +2682,6 @@ const runUpdateInstall = async (allowOverride = false, target = null) => {
   const version = pending?.version || (!allowOverride && !majorHeld.value && majorVersion.value) || null
   if (version && backendCapabilities.value?.major_update_confirmation !== true) {
     updateError.value = 'This backend has not confirmed major update support. Refresh and check for updates again.'
-    return
-  }
-  if (!version && !allowOverride && !majorHeld.value && updateStatus.value?.major_update_available === true) {
-    updateError.value = 'The major version could not be verified. Check for updates again.'
     return
   }
   if (version) {
@@ -5863,7 +5860,7 @@ const serviceToolGroups = computed(() => [
           ? (updateOperationProgress.value || 'An update operation is running in the background.')
           : 'Check versions and install supported service updates.',
         visible: updateSupported.value,
-        status: updateOperationBusy.value ? 'Running' : updatePanelOpen.value ? 'Open' : majorVersion.value ? 'Major update' : '',
+        status: updateOperationBusy.value ? 'Running' : updatePanelOpen.value ? 'Open' : majorUnverified.value ? 'Check major update' : majorVersion.value ? 'Major update' : '',
         onSelect: toggleUpdatePanel,
       },
       {
@@ -5920,7 +5917,7 @@ watch(
 )
 
 const serviceToolsNeedAttention = computed(() => (
-  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || !!majorVersion.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
+  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || majorUnverified.value || !!majorVersion.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
   || (isNzbDavService.value && (infinidyskV2NeedsAttention(infinidyskV2State.value.majorJob) || infinidyskV2NoticeVisible(infinidyskV2State.value.postgresJob)))
 ))
 
@@ -8443,10 +8440,13 @@ onMounted(async () => {
                     </div>
                     <div>Current version: <span class="text-slate-100">{{ updateCurrentVersion }}</span></div>
                     <div>Last check: <span class="text-slate-100">{{ updateLastCheckedDisplay }}</span></div>
-                    <div v-if="updateAvailableVersion && !isMajorConflict(updateStatus) && (!majorVersion || (majorHeld && updateStatusLabel === 'update_available'))">
+                    <div v-if="updateAvailableVersion && !majorUnverified && !isMajorConflict(updateStatus) && (!majorVersion || (majorHeld && updateStatusLabel === 'update_available'))">
                       {{ majorHeld ? 'Eligible update' : 'Available' }}: <span class="text-slate-100">{{ updateAvailableVersion }}</span>
                     </div>
-                    <div v-if="majorVersion || majorChallenge" class="dumb-alert dumb-alert--warning mt-2 flex max-w-xl items-start gap-2 p-3 leading-relaxed" role="status">
+                    <div v-if="majorUnverified" class="dumb-alert dumb-alert--warning mt-2 max-w-xl p-3" role="status">
+                      Major version unverified. Check for updates again before installing.
+                    </div>
+                    <div v-else-if="majorVersion || majorChallenge" class="dumb-alert dumb-alert--warning mt-2 flex max-w-xl items-start gap-2 p-3 leading-relaxed" role="status">
                       <span class="material-symbols-rounded" aria-hidden="true">warning</span>
                       <div class="min-w-0 space-y-1 break-words">
                         <strong>Major update available: {{ majorChallenge?.current || updateCurrentVersion }} → {{ majorChallenge?.version || majorVersion }}</strong>
@@ -8505,7 +8505,7 @@ onMounted(async () => {
                       <span>{{ updateCheckLoading ? 'Checking...' : 'Check for updates' }}</span>
                     </button>
                     <button
-                      v-if="!configuredSavedTarget && (updateStatusLabel === 'update_available' || (majorChallenge && canReviewAction(false)))"
+                      v-if="!majorUnverified && !configuredSavedTarget && (updateStatusLabel === 'update_available' || (majorChallenge && canReviewAction(false)))"
                       class="button-small border border-slate-50/20 hover:start !py-2 !px-3 !gap-1"
                       :disabled="updateOperationBusy"
                       @click="runUpdateInstall(false)"
@@ -8514,7 +8514,7 @@ onMounted(async () => {
                       <span>{{ installActionLabel }}</span>
                     </button>
                     <button
-                      v-if="configuredTargetNeedsInstall"
+                      v-if="!majorUnverified && configuredTargetNeedsInstall"
                       class="button-small border border-emerald-500/40 hover:start !py-2 !px-3 !gap-1"
                       :disabled="updateOperationBusy || !canReviewAction(false, 'configured')"
                       :title="configuredTargetTooltip"
@@ -8524,7 +8524,7 @@ onMounted(async () => {
                       <span>{{ updateInstallLoading ? 'Installing...' : configuredTargetActionLabel }}</span>
                     </button>
                     <button
-                      v-if="configuredSourceInstallSupported && configuredSavedTarget"
+                      v-if="!majorUnverified && configuredSourceInstallSupported && configuredSavedTarget"
                       class="button-small border border-amber-500/40 hover:apply !py-2 !px-3 !gap-1"
                       :disabled="updateOperationBusy || !canReviewAction(true)"
                       :title="overrideLatestTooltip"
