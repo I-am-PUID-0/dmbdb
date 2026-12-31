@@ -1667,6 +1667,10 @@ let reviewGeneration = 0
 const resetMajorReview = () => {
   reviewGeneration++
   majorChallenge.value = null
+  if (mediaProtectionDecision.value?.updateReview) {
+    mediaProtectionDecision.value = null
+    pendingMediaProtectionOperation = null
+  }
 }
 watch([() => route.params.serviceId, currentServiceName, () => dashboardProcessSourceIdentity(service.value)], resetMajorReview)
 const installActionLabel = computed(() => {
@@ -2453,6 +2457,9 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
   const processName = service.value.process_name
   const displayName = service.value?.name || processName
   const frontendSelfUpdate = isDumbFrontendProcess(processName, service.value?.config_key)
+  // A preflight is not a dispatch. Consume the local offer only when sending
+  // the install request, not while the operator is deciding about playback.
+  majorChallenge.value = null
   setServiceUpdateOperation(processName, {
     operation: 'installing',
     progress: `Installing update for ${displayName}...`,
@@ -2469,17 +2476,22 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
       review.version,
     )
     if (payload?.status === 'protection_required') {
+      const current = review.generation === reviewGeneration && processName === currentServiceName.value
+      // Nothing was installed. Keep an offer for a new attempt after Cancel,
+      // but never retain the previous confirmation or playback choice in it.
+      if (current) majorChallenge.value = review.offer
       setServiceUpdateOperation(processName, {
         operation: 'deferred',
         progress: '',
-        update_status: payload,
-        error: '',
+        update_status: current ? (review.version ? review.status : payload) : { status: 'deferred', reason: 'consent_changed' },
+        error: current ? '' : 'The service or session changed. Check for updates again.',
         completed_at: Date.now(),
       })
-      openMediaProtectionDecision(
+      if (current) openMediaProtectionDecision(
         payload.media_protection,
         'install update',
         (override) => executeUpdateInstall(allowOverride, target, override, review),
+        review,
       )
       return
     }
@@ -2664,12 +2676,12 @@ const runUpdateInstall = async (allowOverride = false, target = null) => {
     const confirmed = window.confirm('This service is pinned to a version, commit, or branch. Override and install the latest update?')
     if (!confirmed) return
   }
-  resetMajorReview()
-  const review = { version, generation: reviewGeneration }
+  const review = { version, generation: ++reviewGeneration, offer: pending, status: updateStatus.value }
   await requestMediaProtectionDecision(
     'update',
     'install update',
     (override) => executeUpdateInstall(allowOverride, target, override, review),
+    review,
   )
 }
 
@@ -5407,12 +5419,14 @@ const openAutoRestartSettings = async () => {
   await loadAutoRestartSettings()
 }
 
-const openMediaProtectionDecision = (preflight, actionLabel, operation) => {
-  mediaProtectionDecision.value = { preflight, actionLabel }
+const openMediaProtectionDecision = (preflight, actionLabel, operation, review = null) => {
+  if (review && review.generation !== reviewGeneration) return
+  mediaProtectionDecision.value = { preflight, actionLabel, updateReview: !!review }
   pendingMediaProtectionOperation = operation
 }
 
 const closeMediaProtectionDecision = () => {
+  if (mediaProtectionDecision.value?.updateReview) reviewGeneration++
   mediaProtectionDecision.value = null
   pendingMediaProtectionOperation = null
 }
@@ -5424,7 +5438,7 @@ const chooseMediaProtectionOverride = async (override) => {
   if (operation) await operation(override)
 }
 
-const requestMediaProtectionDecision = async (action, actionLabel, operation) => {
+const requestMediaProtectionDecision = async (action, actionLabel, operation, review = null) => {
   if (!mediaProtectionSupported.value || !service.value?.process_name) {
     await operation(null)
     return
@@ -5435,12 +5449,14 @@ const requestMediaProtectionDecision = async (action, actionLabel, operation) =>
       service.value.process_name,
       action,
     )
+    if (review && review.generation !== reviewGeneration) return
     if (preflight?.protected) {
-      openMediaProtectionDecision(preflight, actionLabel, operation)
+      openMediaProtectionDecision(preflight, actionLabel, operation, review)
       return
     }
     await operation(null)
   } catch (error) {
+    if (review && review.generation !== reviewGeneration) return
     console.error('Media protection preflight failed:', error)
     toast.error({
       title: 'Protection check failed',

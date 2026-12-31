@@ -95,6 +95,43 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
     } finally { await browser.close() }
   })
 
+  test(name + ': a fresh patch supersedes only the exact stale major inventory it checked', { timeout: 45000 }, async () => {
+    const { browser, page, errors } = await open(type)
+    try {
+      const stale = { status: 'update_available', current_version: '1.2.0', available_version: '2.0.0', major_update_available: true, major_update_version: '2.0.0' }
+      const patch = { status: 'update_available', current_version: '1.2.0', available_version: '1.2.1' }
+      await page.evaluate(({ stale, patch }) => {
+        dashboardProtectionFixture.setLiveOffer('Provider A', stale)
+        dashboardProtectionFixture.setOffers({ 'Provider A': patch, 'Provider B': { status: 'no_update' } })
+      }, { stale, patch })
+      const check = async () => {
+        await page.getByRole('button', { name: 'Check all' }).click()
+        await page.getByRole('button', { name: /Install selected \(1\)/ }).click()
+        await review(page, 'Provider A').waitFor()
+      }
+      const safe = review(page, 'Provider A').getByRole('button', { name: 'Protect & install update for Provider A' })
+      await check()
+      // Even if the displayed eligible version is unchanged, a different
+      // major, source or current version must invalidate the decision.
+      await page.evaluate(offer => dashboardProtectionFixture.setLiveOffer('Provider A', offer), { ...stale, major_update_version: '2.1.0' })
+      await review(page, 'Provider A').waitFor({ state: 'detached' })
+      await page.waitForFunction(() => !dashboardProtectionFixture.snapshot().progress)
+      assert.deepEqual(await installs(page), [])
+      await check()
+      await page.evaluate(offer => dashboardProtectionFixture.changeOnPreflight(offer), { ...patch, current_version: '1.1.0' })
+      await safe.click()
+      await page.waitForFunction(() => !dashboardProtectionFixture.snapshot().progress)
+      assert.deepEqual(await installs(page), [])
+      await page.evaluate(offer => dashboardProtectionFixture.setLiveOffer('Provider A', offer), stale)
+      await check()
+      await safe.click()
+      await page.waitForFunction(() => dashboardProtectionFixture.snapshot().calls.some(call => call.kind === 'install'))
+      assert.deepEqual((await snapshot(page)).calls.filter(call => call.kind === 'http-install').map(call => call.payload),
+        [{ process_name: 'Provider A', allow_override: false, protection_override: 'safe' }])
+      assert.deepEqual(errors, [])
+    } finally { await browser.close() }
+  })
+
   test(name + ': updates use the same decision modal separately for each exact queued target', { timeout: 60000 }, async () => {
     const { browser, page, errors } = await open(type)
     try {
@@ -138,6 +175,12 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       assert.deepEqual(await installs(page), [{ kind: 'install', name: 'Provider B', allow: false, target: null, protectionOverride: 'stop_now' }])
       await row(page, 'Provider A').getByText('Protected · deferred', { exact: true }).waitFor()
       assert.equal((await snapshot(page)).toasts.some(item => item.message?.includes('2 services updated')), false)
+      // Retrying a deferred row must accept its unchanged update_available
+      // inventory while still requiring another independent choice.
+      await page.waitForFunction(() => !dashboardProtectionFixture.snapshot().progress)
+      await installSelected(page, ['Provider A'])
+      await first.getByRole('button', { name: 'Defer operation', exact: true }).click()
+      assert.equal((await installs(page)).length, 1)
       assert.deepEqual(errors, [])
     } finally { await browser.close() }
   })

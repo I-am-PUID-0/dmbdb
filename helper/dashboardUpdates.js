@@ -7,9 +7,13 @@ const normalizeName = (value) => String(value || '')
 export const dashboardUpdateIdentity = row => JSON.stringify({
   process_name: row?.process_name || '',
   config_key: row?.config_key || '',
+  current_version: row?.update_status?.current_version || row?.current_version || '',
+  installed_version: row?.installed_version || '',
+  current_commit: row?.update_status?.current_commit_sha || '',
   available_version: row?.update_status?.available_version || '',
+  available_commit: row?.update_status?.available_commit_sha || '',
   major: row?.update_status?.major_update_available === true,
-  major_version: majorUpdateVersion(row?.update_status),
+  major_version: row?.update_status?.major_update_version || '',
   target_kind: row?.update_status?.configured_target_kind || '',
   target: row?.update_status?.configured_target || null,
   source: row?.source_identity || '',
@@ -213,6 +217,7 @@ export const createDashboardUpdateRows = (services = []) => (
       config_key: String(service?.config_key || service?.key || '').trim(),
       source_identity: dashboardProcessSourceIdentity(service),
       current_version: service?.version || service?.update_status?.current_version || null,
+      installed_version: service?.version || null,
       update_status: service?.update_status && typeof service.update_status === 'object'
         ? { ...service.update_status }
         : null,
@@ -225,6 +230,56 @@ export const createDashboardUpdateRows = (services = []) => (
     }))
     .filter((service) => service.process_name)
 )
+
+const offerIdentity = row => row && JSON.stringify([dashboardUpdateStatus(row), dashboardUpdateIdentity(row)])
+
+const liveUpdateRow = service => {
+  const enabled = service?.config?.enabled ?? service?.enabled
+  if (enabled !== true && enabled !== 'true') return null
+  return createDashboardUpdateRows([service])[0]
+}
+export const dashboardInventoryIdentity = service => offerIdentity(liveUpdateRow(service))
+
+// A forced check can be newer than the independently polled process inventory.
+// Accept that exact old inventory only while it stays unchanged. Once polling
+// catches up, a regression to the old offer is a change, not renewed consent.
+export const dashboardTargetGuard = (row, service, check) => {
+  const target = offerIdentity(row)
+  const initial = dashboardInventoryIdentity(service)
+  let previous = initial && initial === check?.inventory && target === check?.target ? initial : null
+  let valid = !!initial && dashboardUpdateCanInstall(row)
+  const deferred = row?.operation === 'deferred'
+  const matches = (currentRow, live, dispatched = false) => {
+    const inventory = liveUpdateRow(live)
+    if (!valid || target !== offerIdentity(currentRow) || !inventory
+      || inventory.source_identity !== row.source_identity || inventory.config_key !== row.config_key
+      || inventory.installed_version !== row.installed_version) {
+      valid = false
+      return false
+    }
+    // The install endpoint can replace the cached offer with a protection
+    // decision. Retain only missing identity fields; reject any supplied drift.
+    if ((dispatched || deferred) && dashboardUpdateStatus(inventory) === 'protection_required') {
+      previous = null
+      inventory.update_status = { ...row.update_status, ...inventory.update_status, status: row.update_status.status }
+    } else if (deferred && dashboardUpdateStatus(inventory) === 'update_available') {
+      inventory.update_status.status = row.update_status.status
+    }
+    const actual = offerIdentity(inventory)
+    if (actual === target) previous = null
+    else if (actual !== previous) valid = false
+    return valid
+  }
+  // Bind all queued rows now, before another row's playback decision can
+  // give an already-changed target time to disappear and come back.
+  matches(row, service)
+  return matches
+}
+
+export const checkedDashboardOffer = (row, status, inventory) => ({
+  inventory,
+  target: offerIdentity({ ...row, update_status: status }),
+})
 
 export const reconcileDashboardUpdateRows = (
   services = [],

@@ -18,9 +18,11 @@ import {
 } from '~/helper/serviceOrder.js'
 import { dashboardInventoryViewState } from '~/helper/dashboardStatus.js'
 import {
+  checkedDashboardOffer,
   dashboardAvailableUpdateCount,
+  dashboardInventoryIdentity,
+  dashboardTargetGuard,
   dashboardInstallableNames,
-  dashboardProcessSourceIdentity,
   dashboardProtectionSummary,
   dashboardUpdateCanInstall,
   dashboardUpdateIdentity,
@@ -441,8 +443,14 @@ const closeUpdatesPanel = () => {
   updatesPanelOpen.value = false
 }
 
+const checkedOffers = new Map()
+const liveUpdateService = name => processesStore.getProcessesList.find(service => service.process_name === name)
 const checkAllDashboardUpdates = async () => {
   if (dashboardUpdateBusy.value || !dashboardUpdateRows.value.length) return
+  const context = dashboardAuthContext()
+  const token = dashboardUpdateRunToken.value
+  const current = () => token === dashboardUpdateRunToken.value && context === dashboardAuthContext()
+  checkedOffers.clear()
   checkingAllUpdates.value = true
   selectedUpdateNames.value = []
   let failures = 0
@@ -451,10 +459,16 @@ const checkAllDashboardUpdates = async () => {
       updateProgress.value = `Checking ${index + 1} of ${dashboardUpdateRows.value.length}: ${row.display_name || row.process_name}`
       setDashboardUpdateResult(row.process_name, row.update_status, 'checking')
       try {
+        const inventory = dashboardInventoryIdentity(liveUpdateService(row.process_name))
         const payload = await processService.runUpdateCheck(row.process_name, true)
+        if (!current()) return
+        if (payload?.status === 'update_available') {
+          checkedOffers.set(row.process_name, checkedDashboardOffer(row, payload, inventory))
+        }
         setDashboardUpdateResult(row.process_name, payload)
         if (payload?.status === 'error') failures += 1
       } catch (error) {
+        if (!current()) return
         failures += 1
         const message = errorMessage(error, 'Update check failed.')
         setDashboardUpdateResult(row.process_name, row.update_status, 'error', message)
@@ -467,8 +481,10 @@ const checkAllDashboardUpdates = async () => {
       message: `${count} update${count === 1 ? '' : 's'} available${majorUpdateCount.value ? `; ${majorUpdateCount.value} major for review` : ''}${failures ? `; ${failures} check${failures === 1 ? '' : 's'} failed` : ''}.`,
     })
   } finally {
-    checkingAllUpdates.value = false
-    updateProgress.value = ''
+    if (token === dashboardUpdateRunToken.value) {
+      checkingAllUpdates.value = false
+      updateProgress.value = ''
+    }
   }
 }
 
@@ -476,8 +492,9 @@ const installDashboardUpdates = async (requestedNames) => {
   const names = orderDashboardInstallNames(requestedNames, dashboardUpdateRows.value)
     .filter(name => dashboardUpdateCanInstall(updateRowsByProcessName.value.get(name)))
   if (dashboardUpdateBusy.value || !names.length) return
-  const targets = new Map(names.map(name => [name, dashboardUpdateIdentity(updateRowsByProcessName.value.get(name))]))
-  const initialLiveVersions = new Map(names.map(name => [name, processesStore.getProcessesList.find(service => service.process_name === name)?.update_status?.available_version || '']))
+  const guards = new Map(names.map(name => [name, dashboardTargetGuard(
+    updateRowsByProcessName.value.get(name), liveUpdateService(name), checkedOffers.get(name),
+  )]))
   const context = dashboardAuthContext()
   const token = ++dashboardUpdateRunToken.value
   const batchCurrent = () => dashboardPageActive && token === dashboardUpdateRunToken.value && context === dashboardAuthContext()
@@ -490,26 +507,16 @@ const installDashboardUpdates = async (requestedNames) => {
     for (const [index, processName] of names.entries()) {
       if (!batchCurrent()) break
       const row = updateRowsByProcessName.value.get(processName)
-      const currentTarget = () => {
-        const live = processesStore.getProcessesList.find(service => service.process_name === processName)
-        const liveVersion = live?.update_status?.available_version
-        return batchCurrent() && !!live
-          && (live?.config?.enabled === true || live?.config?.enabled === 'true'
-            || (live?.config?.enabled == null && (live.enabled === true || live.enabled === 'true')))
-          && live?.supports_manual_update === true
-          && !(live.update_status?.major_update_available === true && !sameMajorAlternative(live.update_status))
-          && String(live.config_key || live.key || '').trim() === row?.config_key
-          && dashboardProcessSourceIdentity(live) === row?.source_identity
-          && (!liveVersion || liveVersion === initialLiveVersions.get(processName) || liveVersion === row?.update_status?.available_version)
-          && targets.get(processName) === dashboardUpdateIdentity(updateRowsByProcessName.value.get(processName))
-      }
+      let dispatched = false
+      const currentTarget = () => batchCurrent() && guards.get(processName)(
+        updateRowsByProcessName.value.get(processName), liveUpdateService(processName), dispatched,
+      )
       if (!currentTarget()) {
         deferred += 1
         setDashboardUpdateResult(processName, { ...row?.update_status, status: 'deferred', reason: 'consent_changed' }, 'deferred', 'The update target changed. Check this service again before installing.')
         continue
       }
       updateProgress.value = `Installing ${index + 1} of ${names.length}: ${row?.display_name || processName}`
-      let dispatched = false
       try {
         const payload = await runProtectedDashboardUpdate({
           processName,
@@ -748,6 +755,7 @@ watch(() => [
   authStore.isAuthEnabled, authStore.isAuthenticated, authStore.authMode, authStore.user,
 ], () => {
   dashboardUpdateRunToken.value += 1
+  checkedOffers.clear()
   closeDashboardProtectionDecision()
   dashboardUpdateRows.value = []
   selectedUpdateNames.value = []
@@ -765,13 +773,7 @@ watch(() => dashboardUpdateRows.value.map(dashboardUpdateIdentity).join('\n'), (
 watch(minimalMode, enabled => {
   if (enabled) updatesPanelOpen.value = false
 })
-watch(() => processesStore.getProcessesList.map(service => [
-  service.process_name, service.config?.enabled, service.supports_manual_update,
-  service.config_key, service.key,
-  service.update_status?.available_version, service.update_status?.major_update_available,
-  service.update_status?.major_update_version,
-  dashboardProcessSourceIdentity(service),
-]), () => {
+watch(() => processesStore.getProcessesList.map(dashboardInventoryIdentity), () => {
   if (mediaProtectionDecision.value && !mediaProtectionDecision.value.isCurrent()) closeDashboardProtectionDecision()
 }, { deep: true })
 

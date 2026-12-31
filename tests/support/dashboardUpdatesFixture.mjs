@@ -32,6 +32,10 @@ const service = {
  async getCapabilities(){return {dashboard_bulk_updates:true,media_library_protection:true,...globalThis.dashboardCapabilities}},
  async getMediaProtectionPreflight(name,action){
   state.calls.push({kind:'preflight',name,action})
+  if(state.nextLiveOffer){
+    state.processes.find(row=>row.process_name===name).update_status=state.nextLiveOffer
+    state.nextLiveOffer=null
+  }
   if(state.mode==='preflight-error')throw new Error('fixture preflight unavailable')
   return preflight(name)
  },
@@ -71,6 +75,8 @@ app.mount('#app')
 window.dashboardProtectionFixture={
  ready:true,snapshot:()=>JSON.parse(JSON.stringify({calls:state.calls,toasts:state.toasts,rows:states.get('dashboardUpdateRows')?.value,progress:states.get('dashboardUpdateProgress')?.value})),
  setOffers:offers=>{state.offers=offers},
+ setLiveOffer:(name,offer)=>{state.processes.find(row=>row.process_name===name).update_status=offer},
+ changeOnPreflight:offer=>{state.nextLiveOffer=offer},
  setMode:mode=>{state.mode=mode},setLate:(kind=true)=>{state.late=kind},
  setStatus:(result,held=false)=>{state.statusResult=result;state.statusHeld=held},
  releaseStatus:()=>{state.statusHeld=false;releaseStatus?.(state.statusResult);releaseStatus=null},

@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  checkedDashboardOffer,
   createDashboardUpdateRows,
+  dashboardInventoryIdentity,
+  dashboardTargetGuard,
   dashboardProtectionSummary,
   dashboardUpdateIdentity,
   runProtectedDashboardUpdate,
@@ -433,6 +436,43 @@ test('protection summary and target identity retain real instance/version bounda
   const a = createDashboardUpdateRows([{ process_name: 'Sonarr Series', config_key: 'sonarr', config: { enabled: true, branch: 'main' }, supports_manual_update: true, update_status: { status: 'update_available', available_version: '1.2' } }])[0]
   assert.notEqual(dashboardUpdateIdentity(a), dashboardUpdateIdentity({ ...a, update_status: { ...a.update_status, available_version: '1.3' } }))
   assert.notEqual(dashboardUpdateIdentity(a), dashboardUpdateIdentity({ ...a, process_name: 'Sonarr UHD' }))
+})
+
+test('freshly checked target is bound to its exact earlier inventory and cannot regress after catch-up', () => {
+  const initial = {
+    process_name: 'Example', config_key: 'demo', supports_manual_update: true, enabled: true,
+    version: '1.2.0', config: { enabled: true, branch: 'main' },
+    update_status: { status: 'update_available', current_version: '1.2.0', available_version: '2.0.0',
+      major_update_available: true, major_update_version: '2.0.0' },
+  }
+  const patch = { status: 'update_available', current_version: '1.2.0', available_version: '1.2.1' }
+  const [row] = createDashboardUpdateRows([initial])
+  const checked = { ...row, update_status: patch }
+  const check = checkedDashboardOffer(row, patch, dashboardInventoryIdentity(initial))
+  const guard = dashboardTargetGuard(checked, initial, check)
+  assert.equal(guard(checked, initial), true)
+  assert.equal(guard(checked, { ...initial, update_status: patch }), true)
+  assert.equal(guard(checked, initial), false)
+  assert.equal(dashboardTargetGuard(checked, initial)(checked, initial), false)
+  for (const change of [
+    { current_version: '1.1.9' }, { available_version: '2.1.0' },
+    { major_update_available: false }, { major_update_version: '2.0.1' },
+    { configured_target_kind: 'release' }, { configured_target: '2.0.0' },
+    { available_commit_sha: 'fixture' }, { status: 'blocked' },
+  ]) {
+    const drift = { ...initial, update_status: { ...initial.update_status, ...change } }
+    assert.equal(dashboardTargetGuard(checked, initial, check)(checked, drift), false, JSON.stringify(change))
+    const beforeQueue = dashboardTargetGuard(checked, drift, check)
+    assert.equal(beforeQueue(checked, initial), false)
+  }
+  for (const change of [{ version: '1.1.9' }, { config: { enabled: false, branch: 'main' } }, { config: { enabled: true, branch: 'other' } }]) {
+    assert.equal(dashboardTargetGuard(checked, initial, check)(checked, { ...initial, ...change }), false)
+  }
+  const changedRow = { ...checked, update_status: { ...patch, major_update_available: true } }
+  assert.equal(dashboardTargetGuard(checked, initial, check)(changedRow, initial), false)
+  const deferred = { ...checked, operation: 'deferred', update_status: { ...patch, status: 'deferred' } }
+  const refreshed = { ...initial, update_status: patch }
+  assert.equal(dashboardTargetGuard(deferred, refreshed)(deferred, refreshed), true)
 })
 
 test('a deferred target is not inherited by a changed source when the backend omits its version', () => {

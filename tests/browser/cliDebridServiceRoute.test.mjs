@@ -65,6 +65,7 @@ before(async () => {
           }
           if (property === 'runUpdateInstall') return processRepository().runUpdateInstall(...args)
           if (property === 'getCapabilities') return fixture.capabilities || {}
+          if (property === 'getMediaProtectionPreflight') return fixture.preflights.shift()
           if (property === 'runUpdateCheck') {
             const result = fixture.checks.shift()
             if (result.failure) throw new Error(result.failure)
@@ -149,8 +150,9 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       page.setDefaultTimeout(10000)
       const offer = { status: 'update_available', current_version: '1.2.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
       await open(page, {
-        route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
+        route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true, media_library_protection: true },
         inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
+        preflights: [{ protected: false }, { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] }, { protected: false }],
         checks: [
           { ...offer, available_version: 'v2.0.1', major_update_version: 'v2.0.1' },
           { status: 'no_update', current_version: 'v2.0.1' },
@@ -176,7 +178,11 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       assert.equal((await installs()).length, 1)
       // The shared operation survives, but the offer cannot be inherited
       // by a new session without another check and explicit review.
+      await action.click()
+      const choice = page.getByRole('button', { name: 'Keep server running' })
+      await choice.waitFor()
       await page.evaluate(() => window.dispatchEvent(new Event('dumb:session-change')))
+      await choice.waitFor({ state: 'detached' })
       await page.getByText(/Check for updates again before installing/).waitFor()
       assert.equal(await action.count(), 0)
       await page.getByRole('button', { name: /Check for updates/ }).click()
@@ -188,6 +194,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       ])
       assert.match(prompts[0], /1\.2\.0 → v2\.0\.0[\s\S]*breaking changes[\s\S]*back up/)
       assert.match(prompts[2], /1\.2\.0 → v2\.0\.1/)
+      assert.equal(prompts[3], prompts[2])
     } finally { await browser.close() }
   })
 
@@ -234,6 +241,52 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       assert.equal(prompts.length, 3)
       assert.match(prompts[1], /1\.0\.0 → v2\.1\.0/)
       assert.equal(prompts[1], prompts[2])
+    } finally { await browser.close() }
+  })
+
+  test(`${name}: cancelling playback protection keeps the offer, never the major approval or playback choice`, { timeout: 45000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.0.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      const busy = { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] }
+      const deferred = { status: 'protection_required', media_protection: busy }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' },
+        capabilities: { major_update_confirmation: true, media_library_protection: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
+        preflights: [{ protected: false }, { protected: false }, busy, busy, { protected: false }],
+        checks: [{ status: 'no_update', current_version: 'v2.1.0' }],
+        installs: [
+          deferred,
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0' } },
+          deferred,
+          { status: 'updated', current_version: 'v2.1.0' },
+        ],
+      })
+      const prompts = []
+      page.on('dialog', async dialog => { prompts.push(dialog.message()); await dialog.accept() })
+      const action = page.getByRole('button', { name: /Review major update/ })
+      const cancel = page.getByRole('button', { name: 'Defer operation' })
+      const requests = () => page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').map(call => call.payload))
+      await action.click()
+      await cancel.click() // Late protection for the original major.
+      await action.click()
+      await page.getByText(/Major update available: 1.0.0 → v2.1.0/).waitFor()
+      await action.click()
+      await cancel.click() // Preflight protection for the new 409 offer.
+      assert.equal((await requests()).length, 2)
+      await action.click()
+      await page.getByRole('button', { name: 'Keep server running' }).click()
+      await cancel.click() // Protection changed again during dispatch.
+      assert.equal((await requests()).length, 3)
+      await action.click()
+      await page.getByText('no_update', { exact: true }).waitFor()
+      assert.deepEqual((await requests()).map(request => [request.confirm_major_version, request.protection_override]), [
+        ['v2.0.0', undefined], ['v2.0.0', undefined], ['v2.1.0', 'keep_running'], ['v2.1.0', undefined],
+      ])
+      assert.deepEqual(prompts.map(message => message.match(/→ (v[^?]+)/)?.[1]), ['v2.0.0', 'v2.0.0', 'v2.1.0', 'v2.1.0', 'v2.1.0'])
     } finally { await browser.close() }
   })
 
