@@ -233,6 +233,13 @@ export const createDashboardUpdateRows = (services = []) => (
 
 const offerIdentity = row => row && JSON.stringify([dashboardUpdateStatus(row), dashboardUpdateIdentity(row)])
 
+// A declined protection prompt changes the operation, not the checked
+// release. Never apply this normalization to a hold or a changed target.
+export const checkedOfferIdentity = row => dashboardUpdateStatus(row) === 'deferred'
+  && ['protection_declined', 'protection_changed'].includes(row.update_status.reason)
+  ? offerIdentity({ ...row, update_status: { ...row.update_status, status: 'update_available' } })
+  : offerIdentity(row)
+
 const liveUpdateRow = service => {
   const enabled = service?.config?.enabled ?? service?.enabled
   if (enabled !== true && enabled !== 'true') return null
@@ -240,13 +247,16 @@ const liveUpdateRow = service => {
 }
 export const dashboardInventoryIdentity = service => offerIdentity(liveUpdateRow(service))
 
+export const matchesCheckedOffer = (check, row, inventory) => !!check && !check.invalidated
+  && !!inventory && inventory === check.inventory && checkedOfferIdentity(row) === check.target
+
 // A forced check can be newer than the independently polled process inventory.
 // Accept that exact old inventory only while it stays unchanged. Once polling
 // catches up, a regression to the old offer is a change, not renewed consent.
 export const dashboardTargetGuard = (row, service, check) => {
   const target = offerIdentity(row)
   const initial = dashboardInventoryIdentity(service)
-  let previous = initial && initial === check?.inventory && target === check?.target ? initial : null
+  let previous = matchesCheckedOffer(check, row, initial) ? initial : null
   let valid = !!initial && dashboardUpdateCanInstall(row)
   const deferred = row?.operation === 'deferred'
   const matches = (currentRow, live, dispatched = false) => {
@@ -257,6 +267,8 @@ export const dashboardTargetGuard = (row, service, check) => {
       valid = false
       return false
     }
+    // Compare the original inventory before reconciling a deferred status.
+    if (previous && !check.invalidated && offerIdentity(inventory) === previous) return true
     // The install endpoint can replace the cached offer with a protection
     // decision. Retain only missing identity fields; reject any supplied drift.
     if ((dispatched || deferred) && dashboardUpdateStatus(inventory) === 'protection_required') {
@@ -266,8 +278,8 @@ export const dashboardTargetGuard = (row, service, check) => {
       inventory.update_status.status = row.update_status.status
     }
     const actual = offerIdentity(inventory)
-    if (actual === target) previous = null
-    else if (actual !== previous) valid = false
+    previous = null
+    if (actual !== target) valid = false
     return valid
   }
   // Bind all queued rows now, before another row's playback decision can
@@ -285,6 +297,7 @@ export const reconcileDashboardUpdateRows = (
   services = [],
   currentRows = [],
   preserveOperations = false,
+  checkedOffers = null,
 ) => {
   const refreshedRows = createDashboardUpdateRows(services)
   const currentByName = new Map(
@@ -294,6 +307,8 @@ export const reconcileDashboardUpdateRows = (
   return refreshedRows.map((row) => {
     const current = currentByName.get(row.process_name)
     if (!current) return row
+    // The final inventory refresh can still contain the superseded major.
+    if (matchesCheckedOffer(checkedOffers?.get(row.process_name), current, offerIdentity(row))) return current
     const sameTarget = dashboardUpdateIdentity(current) === dashboardUpdateIdentity(row)
     const keepDeferred = current.operation === 'deferred'
       && current.config_key === row.config_key && current.source_identity === row.source_identity
@@ -408,6 +423,18 @@ export const orderDashboardInstallNames = (names, rows) => {
     .filter((row) => requested.has(row.process_name))
     .sort((left, right) => installPriority(left) - installPriority(right))
     .map((row) => row.process_name)
+}
+
+export const dashboardUpdateFeedback = row => {
+  if (row?.error) return row.error
+  const status = row?.update_status
+  const message = typeof status?.message === 'string' ? status.message : ''
+  const major = majorUpdateVersion(status)
+  // The warning already describes discovery. A later protection decision,
+  // failure or recovery hold can carry the same major metadata.
+  if (major && (status.status === 'update_available' || status.reason === 'major_update_requires_selection')
+    && (message.startsWith('Major upgrade available:') || message.startsWith(`Audiobookshelf ${major} is available.`))) return ''
+  return message
 }
 
 export const formatDashboardUpdateStatus = (row) => {

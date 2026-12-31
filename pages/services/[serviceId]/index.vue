@@ -70,6 +70,7 @@ import { isTpaServiceKey, selectTpaPublicRoute } from '~/helper/tpaPublicRoutes.
 import { formatTimestamp } from '~/helper/formatTimestamp.js'
 import {
   dashboardProcessSourceIdentity,
+  dashboardUpdateIdentity,
   formatUpdateTiming,
   isDumbFrontendProcess,
   isUpdateTransportInterruption,
@@ -1672,7 +1673,20 @@ const resetMajorReview = () => {
     pendingMediaProtectionOperation = null
   }
 }
-watch([() => route.params.serviceId, currentServiceName, () => dashboardProcessSourceIdentity(service.value)], resetMajorReview)
+// Bind playback and major decisions to the actual offer. Fresh timestamps
+// and messages alone do not identify a different release.
+const reviewIdentity = computed(() => dashboardUpdateIdentity({
+  process_name: currentServiceName.value,
+  config_key: service.value?.config_key,
+  installed_version: service.value?.version,
+  source_identity: dashboardProcessSourceIdentity(service.value),
+  update_status: updateStatus.value,
+}))
+watch([
+  () => route.params.serviceId, reviewIdentity, updateStatusLabel,
+  () => updateStatus.value?.reason, () => updateStatus.value?.source_kind,
+  () => updateStatus.value?.release_tag, () => updateStatus.value?.branch,
+], resetMajorReview, { flush: 'sync' })
 const installActionLabel = computed(() => {
   if (updateInstallLoading.value) return 'Installing...'
   if ((majorVersion.value && !majorHeld.value) || majorChallenge.value) return 'Review major update'
@@ -1702,7 +1716,7 @@ watch(currentServiceUpdateOperation, (operation) => {
     updateStatus.value = operation.update_status
   }
   updateError.value = operation.error || ''
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 const configuredSourceInstallSupported = computed(() => backendCapabilities.value?.configured_source_install === true)
 const configuredSavedTarget = computed(() => resolveConfiguredSourceTarget(
   service.value?.config,
@@ -2460,11 +2474,21 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
   // A preflight is not a dispatch. Consume the local offer only when sending
   // the install request, not while the operator is deciding about playback.
   majorChallenge.value = null
+  const startedAt = Date.now()
+  const staleResponse = () => {
+    if (review.generation === reviewGeneration && processName === currentServiceName.value) return false
+    const operation = serviceUpdateOperationFor(serviceUpdateOperations.value, processName)
+    if (operation?.operation === 'installing' && operation.started_at === startedAt) {
+      // End only our attempt, leaving the newer status and its target intact.
+      setServiceUpdateOperation(processName, { operation: 'idle', progress: '', completed_at: Date.now() })
+    }
+    return true
+  }
   setServiceUpdateOperation(processName, {
     operation: 'installing',
     progress: `Installing update for ${displayName}...`,
     error: '',
-    started_at: Date.now(),
+    started_at: startedAt,
     completed_at: null,
   })
   try {
@@ -2476,22 +2500,23 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
       review.version,
     )
     if (payload?.status === 'protection_required') {
-      const current = review.generation === reviewGeneration && processName === currentServiceName.value
-      // Nothing was installed. Keep an offer for a new attempt after Cancel,
-      // but never retain the previous confirmation or playback choice in it.
-      if (current) majorChallenge.value = review.offer
+      if (staleResponse()) return
+      // Publish controller feedback before binding the new modal. A changed
+      // status invalidates the previous decision synchronously.
       setServiceUpdateOperation(processName, {
         operation: 'deferred',
         progress: '',
-        update_status: current ? (review.version ? review.status : payload) : { status: 'deferred', reason: 'consent_changed' },
-        error: current ? '' : 'The service or session changed. Check for updates again.',
+        update_status: review.version ? review.status : payload,
+        error: '',
         completed_at: Date.now(),
       })
-      if (current) openMediaProtectionDecision(
+      majorChallenge.value = review.offer
+      const followup = { ...review, generation: reviewGeneration }
+      openMediaProtectionDecision(
         payload.media_protection,
         'install update',
-        (override) => executeUpdateInstall(allowOverride, target, override, review),
-        review,
+        (override) => executeUpdateInstall(allowOverride, target, override, followup),
+        followup,
       )
       return
     }
@@ -2604,9 +2629,8 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
     const payload = error?.response?.data
     const detail = payload?.detail
     if (error?.response?.status === 409 && isMajorConflict(detail)) {
-      const current = review.generation === reviewGeneration && processName === currentServiceName.value
-      const version = current ? majorUpdateVersion({ ...detail, major_update_available: true }) : ''
-      if (version) majorChallenge.value = { version, current: detail.current_version, target, allowOverride }
+      if (staleResponse()) return
+      const version = majorUpdateVersion({ ...detail, major_update_available: true })
       // Replace any previous install offer or protection_required result.
       // Never persist protection overrides, an action choice, or stale targets.
       setServiceUpdateOperation(processName, {
@@ -2621,9 +2645,11 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
             major_update_version: version,
           } : {}),
         },
-        error: current ? detail.message || '' : '',
+        error: detail.message || '',
         completed_at: Date.now(),
       })
+      // The synchronous identity watcher has now retired the old offer.
+      if (version) majorChallenge.value = { version, current: detail.current_version, target, allowOverride }
       return
     }
     const message = String(

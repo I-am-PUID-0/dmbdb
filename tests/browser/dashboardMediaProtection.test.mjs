@@ -99,10 +99,13 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
     const { browser, page, errors } = await open(type)
     try {
       const stale = { status: 'update_available', current_version: '1.2.0', available_version: '2.0.0', major_update_available: true, major_update_version: '2.0.0' }
-      const patch = { status: 'update_available', current_version: '1.2.0', available_version: '1.2.1' }
+      const patch = { ...stale, available_version: '1.2.1', message: 'Major upgrade available: 1.2.0 → 2.0.0.' }
       await page.evaluate(({ stale, patch }) => {
         dashboardProtectionFixture.setLiveOffer('Provider A', stale)
-        dashboardProtectionFixture.setOffers({ 'Provider A': patch, 'Provider B': { status: 'no_update' } })
+        dashboardProtectionFixture.setOffers({
+          'Provider A': patch,
+          'Provider B': { ...patch, status: 'blocked', reason: 'backend_hold', message: 'Storage recovery in progress.' },
+        })
       }, { stale, patch })
       const check = async () => {
         await page.getByRole('button', { name: 'Check all' }).click()
@@ -111,6 +114,8 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       }
       const safe = review(page, 'Provider A').getByRole('button', { name: 'Protect & install update for Provider A' })
       await check()
+      assert.equal(await row(page, 'Provider A').getByText(patch.message).count(), 0)
+      assert.equal(await row(page, 'Provider B').getByText('Storage recovery in progress.').count(), 1)
       // Even if the displayed eligible version is unchanged, a different
       // major, source or current version must invalidate the decision.
       await page.evaluate(offer => dashboardProtectionFixture.setLiveOffer('Provider A', offer), { ...stale, major_update_version: '2.1.0' })
@@ -124,6 +129,18 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       assert.deepEqual(await installs(page), [])
       await page.evaluate(offer => dashboardProtectionFixture.setLiveOffer('Provider A', offer), stale)
       await check()
+      // The final refresh still has the old major. Keep the checked patch,
+      // but require a new protection decision for the deferred retry.
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => !dashboardProtectionFixture.snapshot().progress)
+      const a = row(page, 'Provider A')
+      await a.getByText('Deferred. No update was started for this service.').waitFor()
+      await a.getByText(/Only 1.2.1 can be selected/).waitFor()
+      const checked = (await snapshot(page)).calls.filter(call => call.kind === 'check').length
+      await installSelected(page, ['Provider A'])
+      await safe.waitFor()
+      assert.deepEqual(await installs(page), [])
+      assert.equal((await snapshot(page)).calls.filter(call => call.kind === 'check').length, checked)
       await safe.click()
       await page.waitForFunction(() => dashboardProtectionFixture.snapshot().calls.some(call => call.kind === 'install'))
       assert.deepEqual((await snapshot(page)).calls.filter(call => call.kind === 'http-install').map(call => call.payload),

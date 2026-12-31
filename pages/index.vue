@@ -19,6 +19,9 @@ import {
 import { dashboardInventoryViewState } from '~/helper/dashboardStatus.js'
 import {
   checkedDashboardOffer,
+  checkedOfferIdentity,
+  matchesCheckedOffer,
+  dashboardUpdateFeedback,
   dashboardAvailableUpdateCount,
   dashboardInventoryIdentity,
   dashboardTargetGuard,
@@ -368,6 +371,7 @@ const refreshDashboardUpdateInventory = async (refreshProcesses = false) => {
       processesStore.getProcessesList,
       dashboardUpdateRows.value,
       dashboardUpdateBusy.value,
+      checkedOffers,
     )
     const available = new Set(dashboardInstallableNames(dashboardUpdateRows.value))
     selectedUpdateNames.value = selectedUpdateNames.value.filter((name) => available.has(name))
@@ -462,10 +466,11 @@ const checkAllDashboardUpdates = async () => {
         const inventory = dashboardInventoryIdentity(liveUpdateService(row.process_name))
         const payload = await processService.runUpdateCheck(row.process_name, true)
         if (!current()) return
-        if (payload?.status === 'update_available') {
-          checkedOffers.set(row.process_name, checkedDashboardOffer(row, payload, inventory))
-        }
         setDashboardUpdateResult(row.process_name, payload)
+        if (payload?.status === 'update_available' && inventory === dashboardInventoryIdentity(liveUpdateService(row.process_name))) {
+          const check = checkedDashboardOffer(row, payload, inventory)
+          if (check.inventory !== check.target) checkedOffers.set(row.process_name, check)
+        }
         if (payload?.status === 'error') failures += 1
       } catch (error) {
         if (!current()) return
@@ -766,16 +771,22 @@ watch(() => [
   serviceUiMetadata.value = null
   if (!minimalMode.value && dashboardPageActive && (!authStore.isAuthEnabled || authStore.isAuthenticated)) initializeDashboardUpdates()
 }, { deep: true })
-watch(() => dashboardUpdateRows.value.map(dashboardUpdateIdentity).join('\n'), () => {
+const revalidateOffers = () => {
+  for (const [name, check] of checkedOffers) {
+    if (!matchesCheckedOffer(check, updateRowsByProcessName.value.get(name), dashboardInventoryIdentity(liveUpdateService(name)))) {
+      // Also invalidate guards already queued behind another service.
+      check.invalidated = true
+      checkedOffers.delete(name)
+    }
+  }
   if (mediaProtectionDecision.value && !mediaProtectionDecision.value.isCurrent()) closeDashboardProtectionDecision()
-})
+}
+watch(() => dashboardUpdateRows.value.map(checkedOfferIdentity), revalidateOffers, { flush: 'sync' })
 
 watch(minimalMode, enabled => {
   if (enabled) updatesPanelOpen.value = false
 })
-watch(() => processesStore.getProcessesList.map(dashboardInventoryIdentity), () => {
-  if (mediaProtectionDecision.value && !mediaProtectionDecision.value.isCurrent()) closeDashboardProtectionDecision()
-}, { deep: true })
+watch(() => processesStore.getProcessesList.map(dashboardInventoryIdentity), revalidateOffers, { flush: 'sync' })
 
 const toggleSplitView = () => {
   splitViewEnabled.value = !splitViewEnabled.value
@@ -1569,8 +1580,8 @@ onUnmounted(() => {
                     Choose the exact major release in DUMB Config to upgrade.
                   </span>
                 </div>
-                <div v-if="row.error || (row.update_status?.message && !majorUpdateVersion(row.update_status))" class="mt-1 text-xs" style="color: var(--app-text)">
-                  {{ row.error || row.update_status.message }}
+                <div v-if="dashboardUpdateFeedback(row)" class="mt-1 text-xs" style="color: var(--app-text)">
+                  {{ dashboardUpdateFeedback(row) }}
                 </div>
                 <div v-if="dashboardMediaProtectionSupported" class="mt-2 space-y-1 text-xs text-slate-300" data-update-protection>
                   <div>{{ row.protection_error || dashboardProtectionSummary(row.protection) }}</div>

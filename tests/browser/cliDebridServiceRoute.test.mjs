@@ -32,6 +32,10 @@ before(async () => {
     app.component('ServiceToolsMenu', ServiceToolsMenu)
     app.component('MediaProtectionDecisionModal', MediaProtectionDecisionModal)
     window.cachedUpdate = name => states.get('serviceUpdateOperations').value[name]
+    window.refreshOffer = (name, status) => {
+      const operations = states.get('serviceUpdateOperations')
+      operations.value = { ...operations.value, [name]: { ...window.cachedUpdate(name), update_status: status } }
+    }
     app.mount('#app')
     window.__serviceRouteReady = true
     addEventListener('pagehide', () => app.unmount(), { once: true })
@@ -47,6 +51,7 @@ before(async () => {
       const fixture = window.__serviceRouteFixture
       fixture.calls.push({ kind: 'http', url, payload })
       const result = fixture.installs.shift()
+      if (result.held) await new Promise(resolve => { fixture.releaseInstall = resolve })
       if (result.conflict) throw { response: { status: 409, data: { detail: result.conflict } } }
       return { data: result }
     } }`,
@@ -65,7 +70,11 @@ before(async () => {
           }
           if (property === 'runUpdateInstall') return processRepository().runUpdateInstall(...args)
           if (property === 'getCapabilities') return fixture.capabilities || {}
-          if (property === 'getMediaProtectionPreflight') return fixture.preflights.shift()
+          if (property === 'getMediaProtectionPreflight') {
+            const result = fixture.preflights.shift()
+            if (result.held) await new Promise(resolve => { fixture.releasePreflight = resolve })
+            return result
+          }
           if (property === 'runUpdateCheck') {
             const result = fixture.checks.shift()
             if (result.failure) throw new Error(result.failure)
@@ -287,6 +296,57 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         ['v2.0.0', undefined], ['v2.0.0', undefined], ['v2.1.0', 'keep_running'], ['v2.1.0', undefined],
       ])
       assert.deepEqual(prompts.map(message => message.match(/→ (v[^?]+)/)?.[1]), ['v2.0.0', 'v2.0.0', 'v2.1.0', 'v2.1.0', 'v2.1.0'])
+    } finally { await browser.close() }
+  })
+
+  test(`${name}: offer changes close playback review, invalidate pending checks and reject a late 409`, { timeout: 45000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.0.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      const busy = { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] }
+      const conflict = { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0' }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' },
+        capabilities: { major_update_confirmation: true, media_library_protection: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
+        preflights: [{ protected: false }, busy, { ...busy, held: true }, { protected: false }],
+        checks: [], installs: [{ conflict }, { conflict, held: true }],
+      })
+      const prompts = []
+      page.on('dialog', async dialog => { prompts.push(dialog.message()); await dialog.accept() })
+      const action = page.getByRole('button', { name: /Review major update/ })
+      const choice = page.getByRole('button', { name: 'Keep server running' })
+      await action.click()
+      await page.getByText(/Major update available: 1.0.0 → v2.1.0/).waitFor()
+      await action.click()
+      await choice.waitFor()
+      await page.evaluate(() => window.refreshOffer('Example', { ...window.cachedUpdate('Example').update_status, checked_at: 123 }))
+      assert.equal(await choice.isVisible(), true, 'timestamps alone must not discard a decision')
+      const next = { ...offer, available_version: 'v2.2.0', major_update_version: 'v2.2.0' }
+      await page.evaluate(status => window.refreshOffer('Example', status), next)
+      await choice.waitFor({ state: 'detached' })
+      await page.getByText(/Major update available: 1.0.0 → v2.2.0/).waitFor()
+      await action.click()
+      await page.waitForFunction(() => !!window.__serviceRouteFixture.releasePreflight)
+      await page.evaluate(status => {
+        window.refreshOffer('Example', { ...status, current_version: '1.0.1' })
+        window.__serviceRouteFixture.releasePreflight()
+      }, next)
+      await page.getByText(/Major update available: 1.0.1 → v2.2.0/).waitFor()
+      assert.equal(await choice.count(), 0)
+      await action.click()
+      await page.waitForFunction(() => !!window.__serviceRouteFixture.releaseInstall)
+      await page.evaluate(status => {
+        window.refreshOffer('Example', { ...status, current_version: '1.0.1', available_commit_sha: 'new-source' })
+        window.__serviceRouteFixture.releaseInstall()
+      }, next)
+      await page.waitForFunction(() => window.cachedUpdate('Example').operation === 'idle')
+      assert.equal(await page.evaluate(() => window.cachedUpdate('Example').update_status.available_commit_sha), 'new-source')
+      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').length), 2)
+      assert.equal(prompts.length, 4)
+      await page.getByText(/Major update available: 1.0.1 → v2.2.0/).waitFor()
     } finally { await browser.close() }
   })
 

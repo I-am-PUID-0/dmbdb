@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   checkedDashboardOffer,
+  dashboardUpdateFeedback,
   createDashboardUpdateRows,
   dashboardInventoryIdentity,
   dashboardTargetGuard,
@@ -470,9 +471,32 @@ test('freshly checked target is bound to its exact earlier inventory and cannot 
   }
   const changedRow = { ...checked, update_status: { ...patch, major_update_available: true } }
   assert.equal(dashboardTargetGuard(checked, initial, check)(changedRow, initial), false)
-  const deferred = { ...checked, operation: 'deferred', update_status: { ...patch, status: 'deferred' } }
+  const deferred = { ...checked, operation: 'deferred', update_status: { ...patch, status: 'deferred', reason: 'protection_declined' } }
+  const retry = dashboardTargetGuard(deferred, initial, check)
+  assert.equal(retry(deferred, initial), true)
+  assert.equal(retry({ ...deferred, operation: 'awaiting_protection' }, initial), true)
+  const changed = { ...deferred, update_status: { ...deferred.update_status, reason: 'consent_changed' } }
+  assert.equal(dashboardTargetGuard(changed, initial, check)(changed, initial), false)
+  const holds = new Map([[row.process_name, check]])
+  assert.equal(reconcileDashboardUpdateRows([initial], [deferred], false, holds)[0].update_status.available_version, '1.2.1')
+  check.invalidated = true
+  assert.equal(retry(deferred, initial), false)
+  assert.equal(dashboardTargetGuard(deferred, initial, check)(deferred, initial), false)
+  assert.equal(reconcileDashboardUpdateRows([initial], [deferred], false, holds)[0].update_status.available_version, '2.0.0')
   const refreshed = { ...initial, update_status: patch }
   assert.equal(dashboardTargetGuard(deferred, refreshed)(deferred, refreshed), true)
+})
+
+test('major warnings do not hide subsequent protection, failure, or recovery feedback', () => {
+  const offer = { major_update_available: true, major_update_version: 'v3.0.1', current_version: '2.38.0', available_version: '2.39.0' }
+  const feedback = (status, message, reason) => dashboardUpdateFeedback({ update_status: { ...offer, status, reason, message } })
+  assert.equal(feedback('update_available', 'Major upgrade available: 2.38.0 → v3.0.1.'), '')
+  assert.equal(feedback('update_available', 'Audiobookshelf v3.0.1 is available. Back up configuration and metadata.'), '')
+  assert.equal(feedback('blocked', 'Recovery in progress', 'backend_hold'), 'Recovery in progress')
+  assert.equal(feedback('deferred', 'Playback is active'), 'Playback is active')
+  assert.equal(feedback('protection_required', 'A new protection decision is required'), 'A new protection decision is required')
+  assert.equal(feedback('error', 'Install failed'), 'Install failed')
+  assert.equal(dashboardUpdateFeedback({ error: 'Request interrupted', update_status: offer }), 'Request interrupted')
 })
 
 test('a deferred target is not inherited by a changed source when the backend omits its version', () => {
