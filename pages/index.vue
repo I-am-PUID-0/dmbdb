@@ -18,6 +18,7 @@ import {
 } from '~/helper/serviceOrder.js'
 import { dashboardInventoryViewState } from '~/helper/dashboardStatus.js'
 import {
+  dashboardAvailableUpdateCount,
   dashboardInstallableNames,
   dashboardProcessSourceIdentity,
   dashboardProtectionSummary,
@@ -186,9 +187,7 @@ const updateRowsByProcessName = computed(() => new Map(
 ))
 const availableUpdateNames = computed(() => dashboardInstallableNames(dashboardUpdateRows.value))
 const majorUpdateCount = computed(() => dashboardUpdateRows.value.filter(row => majorUpdateVersion(row.update_status)).length)
-const availableUpdateCount = computed(() => dashboardUpdateRows.value.filter(row =>
-  dashboardUpdateCanInstall(row) || majorUpdateVersion(row.update_status),
-).length)
+const availableUpdateCount = computed(() => dashboardAvailableUpdateCount(dashboardUpdateRows.value))
 const selectedInstallableNames = computed(() => {
   const available = new Set(availableUpdateNames.value)
   return selectedUpdateNames.value.filter((name) => available.has(name))

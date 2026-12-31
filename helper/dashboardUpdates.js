@@ -318,6 +318,13 @@ export const dashboardUpdateStatus = (row) => String(
   row?.update_status?.status || 'not_checked'
 ).trim().toLowerCase()
 
+// Count each service once, including review-only releases. A separate
+// same-major patch must not turn the advisory into a second service.
+export const dashboardAvailableUpdateCount = rows => (
+  (Array.isArray(rows) ? rows : [])
+    .filter(row => dashboardUpdateCanInstall(row) || majorUpdateVersion(row?.update_status)).length
+)
+
 export const dashboardInstallableNames = (rows) => (
   (Array.isArray(rows) ? rows : [])
     .filter(dashboardUpdateCanInstall)

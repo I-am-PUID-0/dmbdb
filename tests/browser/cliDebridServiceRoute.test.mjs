@@ -13,6 +13,7 @@ before(async () => {
   bundle = await buildVueComponentHarness(`
     import { createApp, h, ref } from 'vue'
     import ServiceToolsMenu from '~/components/ServiceToolsMenu.vue'
+    import MediaProtectionDecisionModal from '~/components/MediaProtectionDecisionModal.vue'
     import ServicePage from '~/pages/services/[serviceId]/index.vue'
     const states = new Map()
     globalThis.useState = (key, initial) => {
@@ -29,6 +30,8 @@ before(async () => {
       },
     })
     app.component('ServiceToolsMenu', ServiceToolsMenu)
+    app.component('MediaProtectionDecisionModal', MediaProtectionDecisionModal)
+    window.cachedUpdate = name => states.get('serviceUpdateOperations').value[name]
     app.mount('#app')
     window.__serviceRouteReady = true
     addEventListener('pagehide', () => app.unmount(), { once: true })
@@ -148,7 +151,10 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await open(page, {
         route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
         inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
-        checks: [{ status: 'no_update', current_version: 'v2.0.1' }],
+        checks: [
+          { ...offer, available_version: 'v2.0.1', major_update_version: 'v2.0.1' },
+          { status: 'no_update', current_version: 'v2.0.1' },
+        ],
         installs: [
           { conflict: { reason: 'major_update_target_changed', current_version: '1.2.0', major_update_version: 'v2.0.1', message: 'Target changed. Review again.' } },
           { status: 'updated', current_version: 'v2.0.1' },
@@ -168,6 +174,12 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await action.click()
       await page.getByText('Target changed. Review again.').waitFor()
       assert.equal((await installs()).length, 1)
+      // The shared operation survives, but the offer cannot be inherited
+      // by a new session without another check and explicit review.
+      await page.evaluate(() => window.dispatchEvent(new Event('dumb:session-change')))
+      await page.getByText(/Check for updates again before installing/).waitFor()
+      assert.equal(await action.count(), 0)
+      await page.getByRole('button', { name: /Check for updates/ }).click()
       await action.click()
       await page.getByText('no_update', { exact: true }).waitFor()
       assert.deepEqual((await installs()).map(call => call.payload), [
@@ -176,6 +188,52 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       ])
       assert.match(prompts[0], /1\.2\.0 → v2\.0\.0[\s\S]*breaking changes[\s\S]*back up/)
       assert.match(prompts[2], /1\.2\.0 → v2\.0\.1/)
+    } finally { await browser.close() }
+  })
+
+  test(`${name}: a changed major after protection can be reviewed without reusing consent or the protection override`, { timeout: 45000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.0.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
+        checks: [{ status: 'no_update', current_version: 'v2.1.0' }],
+        installs: [
+          { status: 'protection_required', media_protection: { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] } },
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.0.0', major_update_version: 'v2.1.0', message: 'Target changed.' } },
+          { status: 'updated', current_version: 'v2.1.0' },
+        ],
+      })
+      const prompts = []
+      page.on('dialog', async dialog => {
+        prompts.push(dialog.message())
+        if (prompts.length === 2) await dialog.dismiss()
+        else await dialog.accept()
+      })
+      const action = page.getByRole('button', { name: /Review major update/ })
+      await action.click()
+      await page.getByRole('button', { name: 'Keep server running' }).click()
+      await page.getByText(/Major update available: 1.0.0 → v2.1.0/).waitFor()
+      const cached = await page.evaluate(() => window.cachedUpdate('Example'))
+      assert.equal(cached.operation, 'idle')
+      assert.equal(cached.update_status.status, 'blocked')
+      assert.equal(cached.update_status.major_update_version, 'v2.1.0')
+      assert.equal(cached.update_status.media_protection, undefined)
+      await action.click()
+      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').length), 2)
+      await action.click()
+      await page.getByText('no_update', { exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').map(call => call.payload)), [
+        { process_name: 'Example', allow_override: false, confirm_major_version: 'v2.0.0' },
+        { process_name: 'Example', allow_override: false, confirm_major_version: 'v2.0.0', protection_override: 'keep_running' },
+        { process_name: 'Example', allow_override: false, confirm_major_version: 'v2.1.0' },
+      ])
+      assert.equal(prompts.length, 3)
+      assert.match(prompts[1], /1\.0\.0 → v2\.1\.0/)
+      assert.equal(prompts[1], prompts[2])
     } finally { await browser.close() }
   })
 
@@ -189,7 +247,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
         route: 'Example', query: { utility: 'updates' },
         capabilities: { configured_source_install: true, major_update_confirmation: true },
         inventory: [{ process_name: 'Example', config_key: 'example', config: { release_version_enabled: true, release_version: 'v3.0.1' }, enabled: true, supports_manual_update: true, update_status: offer }],
-        checks: [{ status: 'no_update', current_version: 'v3.0.1' }],
+        checks: [offer, { status: 'no_update', current_version: 'v3.0.1' }],
         installs: [
           { conflict: { reason: 'major_update_confirmation_required', current_version: '2.39.0', major_update_version: 'v4.0.0', message: 'Confirm the override.' } },
           { conflict: { reason: 'major_update_target_changed', message: 'Recheck this source.' } },
@@ -201,10 +259,17 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       const override = page.getByRole('button', { name: /Override \+ latest/ })
       await override.click()
       await page.getByText('Confirm the override.').waitFor()
+      const configured = page.getByRole('button', { name: /Install configured release/ })
+      assert.equal(await configured.isDisabled(), true, 'override challenge cannot be reused for a configured release')
       assert.equal(prompts.length, 1)
       await override.click()
       await page.getByText('Recheck this source.').waitFor()
-      await page.getByRole('button', { name: /Install configured release/ }).click()
+      await page.getByText(/Check for updates again before installing/).waitFor()
+      assert.equal(await override.isDisabled(), true)
+      assert.equal(await configured.isDisabled(), true)
+      assert.equal(await page.getByText(/Major update available:/).count(), 0)
+      await page.getByRole('button', { name: /Check for updates/ }).click()
+      await configured.click()
       await page.getByText('no_update', { exact: true }).waitFor()
       const requests = await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').map(call => call.payload))
       assert.deepEqual(requests, [

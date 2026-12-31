@@ -1651,11 +1651,18 @@ const updateNextCheckDisplay = computed(() => {
   return ts ? formatTimestamp(ts * 1000, uiStore.logTimestampFormat) : 'Not scheduled'
 })
 const updateStatusLabel = computed(() => updateStatus.value?.status || 'unknown')
-const majorVersion = computed(() => majorUpdateVersion(updateStatus.value))
+const isMajorConflict = status => ['major_update_confirmation_required', 'major_update_target_changed'].includes(status?.reason)
+const majorVersion = computed(() => isMajorConflict(updateStatus.value) ? '' : majorUpdateVersion(updateStatus.value))
 const majorHeld = computed(() => updateStatus.value?.reason === 'major_update_requires_selection' || sameMajorAlternative(updateStatus.value))
 // An override can resolve a different release than the saved source. A 409
 // supplies a review offer, never authorization to retry an installation.
 const majorChallenge = ref(null)
+// Only the original, still-current action can review this response. Cached
+// conflicts carry no action identity or consent, so require a fresh check.
+const canReviewAction = (allowOverride, target = null) => majorChallenge.value
+  ? majorChallenge.value.allowOverride === allowOverride && majorChallenge.value.target === target
+  : !isMajorConflict(updateStatus.value)
+const majorRecheckRequired = computed(() => isMajorConflict(updateStatus.value) && !majorChallenge.value)
 let reviewGeneration = 0
 const resetMajorReview = () => {
   reviewGeneration++
@@ -2584,16 +2591,25 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
     }
     const payload = error?.response?.data
     const detail = payload?.detail
-    if (error?.response?.status === 409
-      && ['major_update_confirmation_required', 'major_update_target_changed'].includes(detail?.reason)) {
-      const version = majorUpdateVersion({ ...detail, major_update_available: true })
-      if (version && review.generation === reviewGeneration) {
-        majorChallenge.value = { version, current: detail.current_version, target, allowOverride }
-      }
+    if (error?.response?.status === 409 && isMajorConflict(detail)) {
+      const current = review.generation === reviewGeneration && processName === currentServiceName.value
+      const version = current ? majorUpdateVersion({ ...detail, major_update_available: true }) : ''
+      if (version) majorChallenge.value = { version, current: detail.current_version, target, allowOverride }
+      // Replace any previous install offer or protection_required result.
+      // Never persist protection overrides, an action choice, or stale targets.
       setServiceUpdateOperation(processName, {
         operation: 'idle',
         progress: '',
-        error: detail.message || 'The update target changed. Check for updates and review the new version.',
+        update_status: {
+          status: 'blocked', reason: detail.reason,
+          ...(version ? {
+            current_version: detail.current_version,
+            available_version: version,
+            major_update_available: true,
+            major_update_version: version,
+          } : {}),
+        },
+        error: current ? detail.message || '' : '',
         completed_at: Date.now(),
       })
       return
@@ -2621,9 +2637,9 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
 
 const runUpdateInstall = async (allowOverride = false, target = null) => {
   if (!updateSupported.value || !service.value?.process_name || updateOperationBusy.value) return
+  if (!canReviewAction(allowOverride, target)) return
   updateError.value = ''
-  const challenge = majorChallenge.value
-  const pending = challenge?.allowOverride === allowOverride && challenge.target === target ? challenge : null
+  const pending = majorChallenge.value
   const version = pending?.version || (!allowOverride && !majorHeld.value && majorVersion.value) || null
   if (version && backendCapabilities.value?.major_update_confirmation !== true) {
     updateError.value = 'This backend has not confirmed major update support. Refresh and check for updates again.'
@@ -8385,7 +8401,7 @@ onMounted(async () => {
                     </div>
                     <div>Current version: <span class="text-slate-100">{{ updateCurrentVersion }}</span></div>
                     <div>Last check: <span class="text-slate-100">{{ updateLastCheckedDisplay }}</span></div>
-                    <div v-if="updateAvailableVersion && (!majorVersion || (majorHeld && updateStatusLabel === 'update_available'))">
+                    <div v-if="updateAvailableVersion && !isMajorConflict(updateStatus) && (!majorVersion || (majorHeld && updateStatusLabel === 'update_available'))">
                       {{ majorHeld ? 'Eligible update' : 'Available' }}: <span class="text-slate-100">{{ updateAvailableVersion }}</span>
                     </div>
                     <div v-if="majorVersion || majorChallenge" class="dumb-alert dumb-alert--warning mt-2 flex max-w-xl items-start gap-2 p-3 leading-relaxed" role="status">
@@ -8400,6 +8416,7 @@ onMounted(async () => {
                         </p>
                       </div>
                     </div>
+                    <div v-else-if="majorRecheckRequired" role="status">Check for updates again before installing. The previous review is no longer current.</div>
                     <div v-else>Status: <span class="text-slate-100">{{ updateStatusLabel }}</span></div>
                     <div
                       v-if="infinidyskInstallMethodLabel"
@@ -8446,7 +8463,7 @@ onMounted(async () => {
                       <span>{{ updateCheckLoading ? 'Checking...' : 'Check for updates' }}</span>
                     </button>
                     <button
-                      v-if="updateStatusLabel === 'update_available' && !configuredSavedTarget"
+                      v-if="!configuredSavedTarget && (updateStatusLabel === 'update_available' || (majorChallenge && canReviewAction(false)))"
                       class="button-small border border-slate-50/20 hover:start !py-2 !px-3 !gap-1"
                       :disabled="updateOperationBusy"
                       @click="runUpdateInstall(false)"
@@ -8457,7 +8474,7 @@ onMounted(async () => {
                     <button
                       v-if="configuredTargetNeedsInstall"
                       class="button-small border border-emerald-500/40 hover:start !py-2 !px-3 !gap-1"
-                      :disabled="updateOperationBusy"
+                      :disabled="updateOperationBusy || !canReviewAction(false, 'configured')"
                       :title="configuredTargetTooltip"
                       @click="runUpdateInstall(false, 'configured')"
                     >
@@ -8467,7 +8484,7 @@ onMounted(async () => {
                     <button
                       v-if="configuredSourceInstallSupported && configuredSavedTarget"
                       class="button-small border border-amber-500/40 hover:apply !py-2 !px-3 !gap-1"
-                      :disabled="updateOperationBusy"
+                      :disabled="updateOperationBusy || !canReviewAction(true)"
                       :title="overrideLatestTooltip"
                       @click="runUpdateInstall(true)"
                     >
