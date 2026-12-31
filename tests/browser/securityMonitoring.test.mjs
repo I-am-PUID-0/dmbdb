@@ -779,7 +779,10 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     const saves = () => state.calls.filter(call => call.method === 'PUT')
     await visible('Evidence now')
     await main.getByText(/Assessed the latest 1000 of 1200/).waitFor()
-    assert.match(await main.locator('.assessment .current').innerText(), /2/)
+    for (const key of ['current', 'historical', 'event', 'unknown']) {
+      const count = main.locator(`.assessment .${key} dd strong`)
+      assert.equal(await count.innerText(), String(state.evidenceCounts[key]), key)
+    }
     await main.locator('.gauge').getByText('1200', { exact: true }).waitFor()
     await visible('In the recent preview')
     const recentFilter = main.getByRole('combobox', { name: 'Filter recent findings by service' })
