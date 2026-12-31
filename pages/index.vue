@@ -513,6 +513,7 @@ const installDashboardUpdates = async (requestedNames) => {
       if (!batchCurrent()) break
       const row = updateRowsByProcessName.value.get(processName)
       let dispatched = false
+      let installingRow = null
       const currentTarget = () => batchCurrent() && guards.get(processName)(
         updateRowsByProcessName.value.get(processName), liveUpdateService(processName), dispatched,
       )
@@ -530,8 +531,12 @@ const installDashboardUpdates = async (requestedNames) => {
           choose: preflight => askDashboardProtectionDecision(row, preflight, currentTarget),
           isCurrent: currentTarget,
           install: override => {
-            dispatched = true
-            return processService.runUpdateInstall(processName, false, null, override)
+            installingRow = updateRowsByProcessName.value.get(processName)
+            return processService.runUpdateInstall(processName, false, null, override, null, () => {
+              if (!currentTarget() || updateRowsByProcessName.value.get(processName) !== installingRow) return false
+              dispatched = true
+              return true
+            })
           },
           onPhase: (phase, preflight) => {
             if (!batchCurrent()) return
@@ -572,6 +577,16 @@ const installDashboardUpdates = async (requestedNames) => {
           )
         }
       } catch (error) {
+        if (error?.code === 'UPDATE_CONSENT_CHANGED') {
+          // A newer row or session owns its own state. Retire just our marker
+          // and do not treat a cancelled dispatch as a frontend restart.
+          if (token === dashboardUpdateRunToken.value && installingRow?.operation === 'installing'
+            && updateRowsByProcessName.value.get(processName) === installingRow) {
+            patchDashboardProtection(processName, { operation: 'idle' })
+          }
+          deferred++
+          continue
+        }
         if (!batchCurrent()) break
         if (
           dispatched &&
@@ -685,8 +700,14 @@ const selectAllAvailableUpdates = () => {
   selectedUpdateNames.value = [...availableUpdateNames.value]
 }
 
+let dashboardSessionGeneration = 0
+const invalidateDashboardSession = () => {
+  dashboardSessionGeneration++
+  checkedOffers.clear()
+  closeDashboardProtectionDecision()
+}
 const dashboardAuthContext = () => JSON.stringify([
-  authStore.isAuthEnabled, authStore.isAuthenticated, authStore.authMode,
+  dashboardSessionGeneration, authStore.isAuthEnabled, authStore.isAuthenticated, authStore.authMode,
   authStore.user?.username || '', authService.getAccessToken(),
 ])
 const closeDashboardProtectionDecision = (choice = null) => {
@@ -1033,12 +1054,14 @@ const syncDashboardUpdatePolling = () => {
 watch(minimalMode, syncDashboardUpdatePolling)
 
 onMounted(() => {
+  window.addEventListener('dumb:session-change', invalidateDashboardSession)
   configStore.loadAutoRestartPolicy()
   uiStore.loadSidebarPreferences()
   syncDashboardUpdatePolling()
 })
 
 onUnmounted(() => {
+  window.removeEventListener('dumb:session-change', invalidateDashboardSession)
   dashboardPageActive = false
   updatesPanelOpen.value = false
   closeDashboardProtectionDecision()

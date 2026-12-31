@@ -3,6 +3,22 @@ import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { buildVueComponentHarness } from './vueComponentHarness.mjs'
+// Keep the app's real exclusiveAction callback and repository. Pause the
+// browser immediately after granting its next service lock.
+export const holdNextServiceLock = page => page.evaluate(() => {
+  const locks = navigator.locks
+  const request = locks.request.bind(locks)
+  delete window.releaseServiceLock
+  locks.request = (key, options, callback) => {
+    if (!key.startsWith('dumb-service:')) return request(key, options, callback)
+    delete locks.request
+    return request(key, options, async lock => {
+      await new Promise(resolve => { window.releaseServiceLock = resolve })
+      return callback(lock)
+    })
+  }
+})
+
 const entry = `
 import * as Vue from 'vue'
 import Dashboard from '~/pages/index.vue'

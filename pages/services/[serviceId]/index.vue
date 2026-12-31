@@ -1665,6 +1665,10 @@ const canReviewAction = (allowOverride, target = null) => !majorUnverified.value
   ? majorChallenge.value.allowOverride === allowOverride && majorChallenge.value.target === target
   : !isMajorConflict(updateStatus.value))
 const majorRecheckRequired = computed(() => isMajorConflict(updateStatus.value) && !majorChallenge.value)
+const majorReviewLabel = computed(() => {
+  if (majorUnverified.value || majorRecheckRequired.value) return 'Check major update'
+  return majorVersion.value || majorChallenge.value ? 'Major update' : ''
+})
 let reviewGeneration = 0
 const resetMajorReview = () => {
   reviewGeneration++
@@ -2476,10 +2480,14 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
   // the install request, not while the operator is deciding about playback.
   majorChallenge.value = null
   const startedAt = Date.now()
-  const staleResponse = () => {
-    if (review.generation === reviewGeneration && processName === currentServiceName.value) return false
+  const ownsAttempt = () => {
     const operation = serviceUpdateOperationFor(serviceUpdateOperations.value, processName)
-    if (operation?.operation === 'installing' && operation.started_at === startedAt) {
+    return operation?.operation === 'installing' && operation.started_at === startedAt
+  }
+  const isCurrent = () => review.generation === reviewGeneration && processName === currentServiceName.value && ownsAttempt()
+  const staleResponse = () => {
+    if (isCurrent()) return false
+    if (ownsAttempt()) {
       // End only our attempt, leaving the newer status and its target intact.
       setServiceUpdateOperation(processName, { operation: 'idle', progress: '', completed_at: Date.now() })
     }
@@ -2499,6 +2507,7 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
       target,
       protectionOverride,
       review.version,
+      isCurrent,
     )
     if (payload?.status === 'protection_required') {
       if (staleResponse()) return
@@ -2576,6 +2585,10 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
       completed_at: Date.now(),
     })
   } catch (error) {
+    if (error?.code === 'UPDATE_CONSENT_CHANGED') {
+      staleResponse()
+      return
+    }
     if (frontendSelfUpdate && isUpdateTransportInterruption(error)) {
       setServiceUpdateOperation(processName, {
         operation: 'installing',
@@ -5861,7 +5874,7 @@ const serviceToolGroups = computed(() => [
           ? (updateOperationProgress.value || 'An update operation is running in the background.')
           : 'Check versions and install supported service updates.',
         visible: updateSupported.value,
-        status: updateOperationBusy.value ? 'Running' : updatePanelOpen.value ? 'Open' : majorUnverified.value ? 'Check major update' : majorVersion.value ? 'Major update' : '',
+        status: updateOperationBusy.value ? 'Running' : updatePanelOpen.value ? 'Open' : majorReviewLabel.value,
         onSelect: toggleUpdatePanel,
       },
       {
@@ -5918,7 +5931,7 @@ watch(
 )
 
 const serviceToolsNeedAttention = computed(() => (
-  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || majorUnverified.value || !!majorVersion.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
+  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || !!majorReviewLabel.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
   || (isNzbDavService.value && (infinidyskV2NeedsAttention(infinidyskV2State.value.majorJob) || infinidyskV2NoticeVisible(infinidyskV2State.value.postgresJob)))
 ))
 

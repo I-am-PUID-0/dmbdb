@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { before, after, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
 import { readFile, readdir } from 'node:fs/promises'
-import { createDashboardUpdatesFixture } from '../support/dashboardUpdatesFixture.mjs'
+import { createDashboardUpdatesFixture, holdNextServiceLock } from '../support/dashboardUpdatesFixture.mjs'
 
 let fixture
 let styledFixture
@@ -147,6 +147,32 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       await page.waitForFunction(() => dashboardProtectionFixture.snapshot().calls.some(call => call.kind === 'install'))
       assert.deepEqual((await snapshot(page)).calls.filter(call => call.kind === 'http-install').map(call => call.payload),
         [{ process_name: 'Provider A', allow_override: false, protection_override: 'safe' }])
+      assert.deepEqual(errors, [])
+    } finally { await browser.close() }
+  })
+
+  test(name + ': a queued dashboard lock rechecks its target and session after playback approval', { timeout: 45000 }, async () => {
+    const { browser, page, errors } = await open(type)
+    try {
+      for (const service of ['Provider A', 'Provider B']) {
+        await holdNextServiceLock(page)
+        await installSelected(page, [service])
+        await review(page, service).getByRole('button', { name: 'Keep server running' }).click()
+        await page.waitForFunction(() => typeof window.releaseServiceLock === 'function')
+        await page.evaluate(name => {
+          if (name === 'Provider A') dashboardProtectionFixture.setLiveOffer(name, {
+            status: 'update_available', current_version: '1.0.0', available_version: '3.0.0',
+            major_update_available: true, major_update_version: '3.0.0',
+          })
+          else dashboardProtectionFixture.renewSession()
+          window.releaseServiceLock()
+        }, service)
+        await page.waitForFunction(() => !dashboardProtectionFixture.snapshot().progress)
+        const state = await snapshot(page)
+        assert.deepEqual(state.calls.filter(call => call.kind === 'http-install'), [])
+        assert.equal(state.rows.find(item => item.process_name === service).operation, 'idle')
+        assert.equal(state.rows.find(item => item.process_name === 'Provider A').update_status.major_update_version, '3.0.0')
+      }
       assert.deepEqual(errors, [])
     } finally { await browser.close() }
   })

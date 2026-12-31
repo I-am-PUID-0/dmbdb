@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { after, before, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
 import { buildVueComponentHarness } from '../support/vueComponentHarness.mjs'
+import { holdNextServiceLock } from '../support/dashboardUpdatesFixture.mjs'
 
 let server
 let origin
@@ -152,6 +153,45 @@ async function open(page, input) {
 }
 
 for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]) {
+  test(`${name}: a service lock cannot send major or playback consent for another target or session`, { timeout: 45000 }, async () => {
+    const browser = await browserType.launch()
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.0.0', available_version: '2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      const busy = { protected: true, blocked: true, media_servers: [{ process_name: 'Plex', activity: { state: 'busy' } }] }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' },
+        capabilities: { major_update_confirmation: true, media_library_protection: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, supports_manual_update: true, update_status: offer }],
+        checks: [{ status: 'no_update', current_version: 'v2.1.0' }],
+        preflights: [busy, busy, { protected: false }], installs: [{ status: 'updated', current_version: 'v2.1.0' }],
+      })
+      const prompts = []
+      page.on('dialog', async dialog => { prompts.push(dialog.message()); await dialog.accept() })
+      const action = page.getByRole('button', { name: /Review major update/ })
+      for (const change of ['target', 'session']) {
+        await holdNextServiceLock(page)
+        await action.click()
+        await page.getByRole('button', { name: 'Keep server running' }).click()
+        await page.waitForFunction(() => typeof window.releaseServiceLock === 'function')
+        await page.evaluate(({ change, offer }) => {
+          if (change === 'session') window.dispatchEvent(new Event('dumb:session-change'))
+          else window.refreshOffer('Example', { ...offer, available_version: 'v2.1.0', major_update_version: 'v2.1.0' })
+          window.releaseServiceLock()
+        }, { change, offer })
+        await page.waitForFunction(() => window.cachedUpdate('Example').operation === 'idle')
+        assert.equal(await page.evaluate(() => window.cachedUpdate('Example').update_status.major_update_version), 'v2.1.0')
+        assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.some(call => call.kind === 'http')), false)
+      }
+      await action.click()
+      await page.getByText('no_update', { exact: true }).waitFor()
+      assert.equal(prompts.length, 3)
+      assert.deepEqual(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').map(call => call.payload)),
+        [{ process_name: 'Example', allow_override: false, confirm_major_version: 'v2.1.0' }])
+    } finally { await browser.close() }
+  })
+
   test(`${name}: an unverified major cannot install or reuse a contradictory conflict`, { timeout: 30000 }, async () => {
     const browser = await browserType.launch()
     try {
@@ -221,6 +261,16 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       assert.deepEqual(await installs(), [])
       await action.click()
       await page.getByText('Target changed. Review again.').waitFor()
+      const assertMenu = async label => {
+        await page.getByTitle('Close Updates panel.').click()
+        const tools = page.getByRole('button', { name: 'Service tools' })
+        assert.equal(await tools.locator('[aria-label="A tool has an active operation"]').count(), 1)
+        await tools.click()
+        const updates = page.getByRole('menuitem', { name: /Check versions and install/ })
+        await updates.getByText(label, { exact: true }).waitFor()
+        await updates.click()
+      }
+      await assertMenu('Major update')
       assert.equal((await installs()).length, 1)
       // The shared operation survives, but the offer cannot be inherited
       // by a new session without another check and explicit review.
@@ -230,6 +280,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await page.evaluate(() => window.dispatchEvent(new Event('dumb:session-change')))
       await choice.waitFor({ state: 'detached' })
       await page.getByText(/Check for updates again before installing/).waitFor()
+      await assertMenu('Check major update')
       assert.equal(await action.count(), 0)
       await page.getByRole('button', { name: /Check for updates/ }).click()
       await action.click()
@@ -241,6 +292,7 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       assert.match(prompts[0], /1\.2\.0 → v2\.0\.0[\s\S]*breaking changes[\s\S]*back up/)
       assert.match(prompts[2], /1\.2\.0 → v2\.0\.1/)
       assert.equal(prompts[3], prompts[2])
+      assert.equal(await page.locator('[aria-label="A tool has an active operation"]').count(), 0)
     } finally { await browser.close() }
   })
 

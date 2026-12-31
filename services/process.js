@@ -277,7 +277,7 @@ export const processRepository = () => ({
     })
     return data
   },
-  async runUpdateInstall(processName, allowOverride = false, target = null, protectionOverride = null, confirmMajorVersion = null) {
+  async runUpdateInstall(processName, allowOverride = false, target = null, protectionOverride = null, confirmMajorVersion = null, isCurrent = () => true) {
     return exclusiveAction(processName, async () => {
       const payload = {
         process_name: processName,
@@ -286,6 +286,11 @@ export const processRepository = () => ({
       if (target) payload.target = target
       if (confirmMajorVersion) payload.confirm_major_version = confirmMajorVersion
       if (protectionOverride) payload.protection_override = protectionOverride
+      // Even an immediately available Web Lock calls us asynchronously.
+      // Recheck the live decision here, not only before requesting the lock.
+      if (isCurrent() !== true) {
+        throw Object.assign(new Error('Update approval changed before dispatch.'), { code: 'UPDATE_CONSENT_CHANGED' })
+      }
       const { data } = await axios.post('/api/process/update-install', payload)
       return data
     })
