@@ -80,7 +80,8 @@ before(async () => {
         && (payload.settings.profile !== 'custom' || payload.settings.max_mb < 10 || payload.settings.max_mb > 1024)) return send({}, 422)
       if (state.lxcAvailable === undefined && 'lxc_guest' in payload.settings) return send({}, 422)
       if (!state.lxcAvailable && payload.settings.lxc_guest) return send({}, 422)
-      state.settings = { ...presets[payload.settings.profile], ...payload.settings }
+      state.settings = { ...presets[payload.settings.profile], ...payload.settings,
+        ...(payload.settings.profile === 'disabled' ? { max_mb: state.settings.max_mb } : {}) }
       state.revision += 'x'
       return send(state.settings)
     }
@@ -881,6 +882,53 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await click('Save settings')
     await main.getByText('Unsaved changes').waitFor({ state: 'hidden' })
     assert.deepEqual(saves().at(-1).payload.settings, { profile: 'enhanced', max_mb: 65536 })
+    const save = async () => {
+      await click('Save settings')
+      await main.getByText('Unsaved changes').waitFor({ state: 'hidden' })
+      return saves().at(-1).payload.settings
+    }
+    // Saved and drafted overrides survive Disabled without a budget write.
+    await click('Disabled')
+    assert.deepEqual(await save(), { profile: 'disabled' })
+    await click('Minimal')
+    assert.equal(await budget.inputValue(), '65536')
+    await budget.fill('4096')
+    await click('Disabled')
+    await click('Minimal')
+    assert.equal(await budget.inputValue(), '4096')
+    await click('Use profile default (25 MiB)')
+    await click('Enhanced')
+    assert.equal(await budget.inputValue(), '500')
+    await click('Minimal')
+    assert.deepEqual(await save(), { profile: 'minimal' })
+    await click('Enhanced')
+    assert.equal(await budget.inputValue(), '500')
+    assert.deepEqual(await save(), { profile: 'enhanced' })
+    await click('Standard')
+    assert.equal(await budget.inputValue(), '150')
+    await main.getByText(/Reducing the saved budget from 500 MiB/).waitFor()
+    await click('Discard changes')
+    await budget.fill('1')
+    await main.getByText(/fall back to 10 MiB/).waitFor()
+    await budget.fill('2048')
+    await main.getByText(/fall back to 1024 MiB/).waitFor()
+    await click('Discard changes')
+
+    // A budget from another client can exceed the browser's exact integer
+    // range. Never present a rounded value as safe to resubmit.
+    state.settings = { ...presets.enhanced, max_mb: 2 ** 54 }
+    state.revision += 'x'
+    await click('Refresh snapshot')
+    await main.getByText(/saved budget exceeds/).waitFor()
+    const count = saves().length
+    for (const profile of ['Minimal', 'Custom', 'Disabled', 'Standard']) {
+      await click(profile)
+      if (profile !== 'Disabled') {
+        assert.equal(await budget.inputValue(), '')
+        assert.ok(await button('Save settings').isDisabled())
+      }
+    }
+    assert.equal(saves().length, count)
     assert.doesNotMatch(await main.innerText(), /unexpected-private-value/)
     await fits()
     assert.deepEqual(errors, [])

@@ -32,11 +32,17 @@ const budget = computed(() => budgetMiB(draft.value.max_mb))
 const presetBudget = computed(() => budgetMiB(props.overview.presets[draft.value.profile]?.max_mb))
 const savedBudget = computed(() => budgetMiB(saved.value.max_mb))
 const supportsBudget = computed(() => props.overview.health.storage?.minimum_budget_mb === 1)
-const budgetEdited = ref(false)
+const followPresetBudget = ref(false)
+const oversizedBudget = computed(() => typeof saved.value.max_mb === 'number' && !Number.isSafeInteger(saved.value.max_mb))
+const budgetInput = computed(() => typeof draft.value.max_mb === 'number' && !budget.value ? '' : draft.value.max_mb)
+const downgradeBudget = computed(() => {
+  if (!budget.value) return null
+  return budget.value < 10 ? 10 : budget.value > 1024 ? 1024 : null
+})
 const invalidBudget = computed(() => draft.value.profile !== 'disabled' && budget.value === null)
 function editBudget(event) {
   const value = event.target.value
-  budgetEdited.value = true
+  followPresetBudget.value = false
   draft.value.max_mb = budgetMiB(value) ?? value
 }
 
@@ -55,7 +61,10 @@ const revision = ref('')
 const changed = computed(() => JSON.stringify(draft.value) !== initial.value)
 const conflict = computed(() => props.overview.revision !== revision.value || JSON.stringify(saved.value) !== initial.value)
 function revert() {
-  budgetEdited.value = false
+  // Carry saved custom/overridden budgets even through Disabled. Never
+  // mistake an imprecise value received over JSON for a preset default.
+  followPresetBudget.value = saved.value.profile !== 'custom' && savedBudget.value !== null
+    && savedBudget.value === budgetMiB(props.overview.presets[saved.value.profile]?.max_mb)
   draft.value = { ...saved.value }
   initial.value = JSON.stringify(saved.value)
   revision.value = props.overview.revision
@@ -66,12 +75,8 @@ watch(saved, () => {
 
 function choose(key) {
   const preset = props.overview.presets[key]
-  // First activation and legacy presets should use their advertised defaults.
-  // An explicit edit or a previously overridden size must survive a profile change.
-  const usePreset = !budgetEdited.value && (!props.overview.installation_id
-    || (!supportsBudget.value && savedBudget.value === props.overview.presets[saved.value.profile]?.max_mb))
   const next = { ...(preset || draft.value), profile: key }
-  if (!usePreset || !preset || key === 'disabled') next.max_mb = draft.value.max_mb
+  if (!followPresetBudget.value || !preset || key === 'disabled') next.max_mb = draft.value.max_mb
   // Scope is an independent consent, never inherited from preset defaults.
   if (showGuestScope.value) next.lxc_guest = key !== 'disabled' && draft.value.lxc_guest === true
   if (supportsProviderDns.value) {
@@ -139,16 +144,18 @@ defineExpose({ revert })
       </div>
       <div class="budget-choice">
         <label>Storage budget (MiB)
-          <input type="text" inputmode="numeric" pattern="[0-9]+" required :value="draft.max_mb" :disabled="busy"
+          <input type="text" inputmode="numeric" pattern="[0-9]+" required :value="budgetInput" :disabled="busy"
             :aria-invalid="invalidBudget" :aria-describedby="invalidBudget ? 'budget-help budget-error' : 'budget-help'" @input="editBudget" />
         </label>
         <div>
           <p id="budget-help">Choose a positive whole number. This is a cleanup target, not a disk reservation. Lowering it can remove older activity in batches.</p>
+          <p v-if="oversizedBudget" role="alert">The saved budget exceeds this browser’s exact number range. Replacing it with a smaller value may remove older records.</p>
           <p v-if="invalidBudget" id="budget-error" role="alert">Enter a whole number of MiB, at least 1, that the dashboard can represent exactly.</p>
           <p v-else-if="!supportsBudget" class="compatibility">Older controllers may require Custom or reject this size.</p>
+          <p v-if="downgradeBudget" role="status" class="budget-decrease">Older controllers fall back to {{ downgradeBudget }} MiB on downgrade and may prune history. Preserve any history you need first.</p>
           <p v-if="overview.installation_id && budget && savedBudget && budget < savedBudget" role="status" class="budget-decrease">Reducing the saved budget from {{ savedBudget }} MiB can remove older records.</p>
           <button v-if="presetBudget && budget !== presetBudget" type="button" class="sec-link" :disabled="busy"
-            @click="budgetEdited = true; draft.max_mb = presetBudget">Use profile default ({{ presetBudget }} MiB)</button>
+            @click="followPresetBudget = true; draft.max_mb = presetBudget">Use profile default ({{ presetBudget }} MiB)</button>
         </div>
       </div>
       <h3>Collection intervals</h3>
