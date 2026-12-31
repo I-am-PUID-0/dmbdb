@@ -161,22 +161,31 @@ for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]
       await open(page, {
         route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
         inventory: [{ process_name: 'Example', config_key: 'example', config: {}, supports_manual_update: true, update_status: { ...offer, major_update_version: null } }],
-        checks: [offer, offer],
+        checks: [offer, offer, offer, offer],
         installs: [
           { conflict: { ...offer, reason: 'major_update_confirmation_required', major_update_available: false } },
-          { conflict: { ...offer, reason: 'major_update_target_changed', available_version: '2.0.1' } },
+          { conflict: { reason: 'major_update_target_changed', major_update_version: 'v2.0.0', available_version: '2.0.0', current_version: '1.0.0' } },
+          { conflict: { ...offer, reason: 'major_update_target_changed', available_version: '2.0.1', message: 'Stale target 2.0.1' } },
+          { conflict: { ...offer, reason: 'major_update_target_changed', major_update_version: null, protection_override: 'safe' } },
         ],
       })
       page.on('dialog', dialog => dialog.accept())
       await page.getByText(/Major version unverified/).waitFor()
       assert.equal(await page.getByRole('button', { name: /Install update|Review major update/ }).count(), 0)
-      for (let i = 0; i < 2; i++) {
+      for (const [index, flagged] of [false, false, true, true].entries()) {
         await page.getByRole('button', { name: /Check for updates/ }).click()
         await page.getByRole('button', { name: /Review major update/ }).click()
         await page.getByText(/Check for updates again before installing/).waitFor()
-        assert.equal(await page.getByRole('button', { name: /Review major update/ }).count(), 0)
+        assert.equal(await page.getByText(/Major version unverified/).count(), flagged ? 1 : 0)
+        assert.equal(await page.getByRole('button', { name: /Install update|Review major update/ }).count(), 0)
+        const cached = await page.evaluate(() => window.cachedUpdate('Example'))
+        assert.equal(cached.error, '')
+        assert.deepEqual(cached.update_status, {
+          status: 'blocked', reason: index === 0 ? 'major_update_confirmation_required' : 'major_update_target_changed',
+          ...(flagged ? { major_update_available: true } : {}),
+        })
       }
-      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').length), 2)
+      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').length), 4)
     } finally { await browser.close() }
   })
 

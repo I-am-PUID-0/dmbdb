@@ -2632,6 +2632,7 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
     if (error?.response?.status === 409 && isMajorConflict(detail)) {
       if (staleResponse()) return
       const version = majorConfirmationVersion(detail)
+      const flagged = detail.major_update_available === true
       // Replace any previous install offer or protection_required result.
       // Never persist protection overrides, an action choice, or stale targets.
       setServiceUpdateOperation(processName, {
@@ -2639,14 +2640,14 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride, r
         progress: '',
         update_status: {
           status: 'blocked', reason: detail.reason,
+          ...(flagged ? { major_update_available: true } : {}),
           ...(version ? {
             current_version: detail.current_version,
             available_version: version,
-            major_update_available: true,
             major_update_version: version,
           } : {}),
         },
-        error: detail.message || '',
+        error: flagged && !version ? '' : detail.message || '',
         completed_at: Date.now(),
       })
       // The synchronous identity watcher has now retired the old offer.
