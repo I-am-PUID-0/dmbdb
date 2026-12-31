@@ -181,6 +181,26 @@ test('bulk selection excludes blocked source targets', () => {
   assert.equal(formatDashboardUpdateStatus(rows[1]), 'Review source')
 })
 
+test('major offers stay out of bulk installation even after deferral; eligible patches stay selectable', () => {
+  const major = {
+    major_update_available: true, major_update_version: 'v3.0.1',
+    status: 'update_available', current_version: '2.38.0', available_version: '3.0.1',
+  }
+  const rows = [
+    { process_name: 'Direct major', update_status: major },
+    { process_name: 'Deferred major', operation: 'deferred', update_status: { ...major, status: 'protection_required' } },
+    { process_name: 'Held major', update_status: { ...major, status: 'no_update', available_version: '2.38.0' } },
+    { process_name: 'Eligible patch', update_status: { ...major, available_version: 'v2.39.0' } },
+    { process_name: 'Malformed target', update_status: { ...major, major_update_version: null } },
+    { process_name: 'Legacy backend', update_status: { status: 'update_available', available_version: '2.0.0' } },
+  ]
+  assert.deepEqual(dashboardInstallableNames(rows), ['Eligible patch', 'Legacy backend'])
+  for (const index of [0, 2, 3]) assert.equal(formatDashboardUpdateStatus(rows[index]), 'Major update available')
+  assert.notEqual(dashboardUpdateIdentity(rows[0]), dashboardUpdateIdentity({
+    ...rows[0], update_status: { ...major, major_update_version: 'v3.0.2' },
+  }))
+})
+
 test('cached scheduled check-only results populate the pending update count', () => {
   const rows = createDashboardUpdateRows([
     {

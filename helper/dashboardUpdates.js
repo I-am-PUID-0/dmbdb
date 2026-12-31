@@ -1,3 +1,5 @@
+import { majorUpdateVersion, sameMajorAlternative } from './updateNotices.js'
+
 const normalizeName = (value) => String(value || '')
   .toLowerCase()
   .replace(/[^a-z0-9]+/g, '')
@@ -6,6 +8,8 @@ export const dashboardUpdateIdentity = row => JSON.stringify({
   process_name: row?.process_name || '',
   config_key: row?.config_key || '',
   available_version: row?.update_status?.available_version || '',
+  major: row?.update_status?.major_update_available === true,
+  major_version: majorUpdateVersion(row?.update_status),
   target_kind: row?.update_status?.configured_target_kind || '',
   target: row?.update_status?.configured_target || null,
   source: row?.source_identity || '',
@@ -320,10 +324,13 @@ export const dashboardInstallableNames = (rows) => (
     .map((row) => row.process_name)
 )
 
-export const dashboardUpdateCanInstall = row => dashboardUpdateStatus(row) === 'update_available'
-  || (row?.operation === 'deferred'
-    && ['protection_required', 'deferred'].includes(dashboardUpdateStatus(row))
-    && !!row?.update_status?.available_version)
+export const dashboardUpdateCanInstall = row => {
+  if (row?.update_status?.major_update_available === true && !sameMajorAlternative(row.update_status)) return false
+  return dashboardUpdateStatus(row) === 'update_available'
+    || (row?.operation === 'deferred'
+      && ['protection_required', 'deferred'].includes(dashboardUpdateStatus(row))
+      && !!row?.update_status?.available_version)
+}
 
 const installPriority = (row) => {
   const key = normalizeName(row?.config_key)
@@ -350,6 +357,7 @@ export const formatDashboardUpdateStatus = (row) => {
   if (row?.operation === 'error') return 'Error'
   if (row?.operation === 'deferred') return row?.update_status?.reason === 'consent_changed' ? 'Review needed · deferred' : 'Protected · deferred'
   if (dashboardUpdateStatus(row) === 'blocked' && row?.update_status?.reason === 'backend_hold') return 'Recovery hold'
+  if (majorUpdateVersion(row?.update_status)) return 'Major update available'
   return {
     not_checked: 'Not checked',
     update_available: 'Update available',

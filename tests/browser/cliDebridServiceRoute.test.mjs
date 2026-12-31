@@ -40,7 +40,15 @@ before(async () => {
     '~/components/SelectComponent.vue': 'export default { render: () => null }',
     '~/components/WhisparrVersionPanel.vue': 'export default { render: () => null }',
     '~/components/BackupStorageSelector.vue': 'export default { render: () => null }',
+    'axios': `export default { post: async (url, payload) => {
+      const fixture = window.__serviceRouteFixture
+      fixture.calls.push({ kind: 'http', url, payload })
+      const result = fixture.installs.shift()
+      if (result.conflict) throw { response: { status: 409, data: { detail: result.conflict } } }
+      return { data: result }
+    } }`,
     '~/services/useService.js': `
+      import { processRepository } from '~/services/process.js'
       const makeService = kind => new Proxy({}, { get: (_, property) => {
         if (property === 'then') return undefined
         return async (...args) => {
@@ -52,13 +60,15 @@ before(async () => {
             await new Promise(resolve => { fixture.releaseInitialStatus = resolve })
             return { update_status: fixture.inventory[0].update_status }
           }
+          if (property === 'runUpdateInstall') return processRepository().runUpdateInstall(...args)
+          if (property === 'getCapabilities') return fixture.capabilities || {}
           if (property === 'runUpdateCheck') {
             const result = fixture.checks.shift()
             if (result.failure) throw new Error(result.failure)
             return result
           }
           if (property === 'fetchServiceLogs') return { reset: true, chunk: 'CLI Debrid starting\\n', cursor: 20, file_id: 'fixture-log', size: 20 }
-          if (property === 'getProcessConfigSchema' || property === 'getCapabilities' || property === 'getConfig' || property === 'getServiceUiStatus') return {}
+          if (property === 'getProcessConfigSchema' || property === 'getConfig' || property === 'getServiceUiStatus') return {}
           if (property === 'fetchServiceConfig') return null
           return {}
         }
@@ -120,7 +130,7 @@ async function open(page, input) {
   await page.addInitScript(value => {
     window.__serviceRouteFixture = { ...value, calls: [] }
     globalThis.process = { client: true }
-    globalThis.useRoute = () => ({ params: { serviceId: value.route }, query: {} })
+    globalThis.useRoute = () => ({ params: { serviceId: value.route }, query: value.query || {} })
     globalThis.useToast = () => Object.fromEntries(['success', 'warning', 'error'].map(name => [name, () => window.__serviceRouteFixture.calls.push({ kind: 'toast', name })]))
     globalThis.navigateTo = async () => {}
   }, input)
@@ -129,6 +139,104 @@ async function open(page, input) {
 }
 
 for (const [name, browserType] of [['chromium', chromium], ['firefox', firefox]]) {
+  test(`${name}: major update review binds consent to one version and never retries a changed target`, { timeout: 60000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 850 } })
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'update_available', current_version: '1.2.0', available_version: 'v2.0.0', major_update_available: true, major_update_version: 'v2.0.0' }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' }, capabilities: { major_update_confirmation: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: {}, enabled: true, supports_manual_update: true, update_status: offer }],
+        checks: [{ status: 'no_update', current_version: 'v2.0.1' }],
+        installs: [
+          { conflict: { reason: 'major_update_target_changed', current_version: '1.2.0', major_update_version: 'v2.0.1', message: 'Target changed. Review again.' } },
+          { status: 'updated', current_version: 'v2.0.1' },
+        ],
+      })
+      const installs = () => page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http'))
+      const prompts = []
+      page.on('dialog', async dialog => {
+        prompts.push(dialog.message())
+        if (prompts.length === 1) await dialog.dismiss()
+        else await dialog.accept()
+      })
+      await page.getByText(/Major update available: 1.2.0 → v2.0.0/).waitFor()
+      const action = page.getByRole('button', { name: /Review major update/ })
+      await action.click()
+      assert.deepEqual(await installs(), [])
+      await action.click()
+      await page.getByText('Target changed. Review again.').waitFor()
+      assert.equal((await installs()).length, 1)
+      await action.click()
+      await page.getByText('no_update', { exact: true }).waitFor()
+      assert.deepEqual((await installs()).map(call => call.payload), [
+        { process_name: 'Example', allow_override: false, confirm_major_version: 'v2.0.0' },
+        { process_name: 'Example', allow_override: false, confirm_major_version: 'v2.0.1' },
+      ])
+      assert.match(prompts[0], /1\.2\.0 → v2\.0\.0[\s\S]*breaking changes[\s\S]*back up/)
+      assert.match(prompts[2], /1\.2\.0 → v2\.0\.1/)
+    } finally { await browser.close() }
+  })
+
+  test(`${name}: saved release and override require separate major decisions`, { timeout: 45000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const offer = { status: 'blocked', reason: 'release', current_version: '2.39.0', available_version: 'v3.0.1', major_update_available: true, major_update_version: 'v3.0.1' }
+      await open(page, {
+        route: 'Example', query: { utility: 'updates' },
+        capabilities: { configured_source_install: true, major_update_confirmation: true },
+        inventory: [{ process_name: 'Example', config_key: 'example', config: { release_version_enabled: true, release_version: 'v3.0.1' }, enabled: true, supports_manual_update: true, update_status: offer }],
+        checks: [{ status: 'no_update', current_version: 'v3.0.1' }],
+        installs: [
+          { conflict: { reason: 'major_update_confirmation_required', current_version: '2.39.0', major_update_version: 'v4.0.0', message: 'Confirm the override.' } },
+          { conflict: { reason: 'major_update_target_changed', message: 'Recheck this source.' } },
+          { status: 'updated', current_version: 'v3.0.1' },
+        ],
+      })
+      const prompts = []
+      page.on('dialog', async dialog => { prompts.push(dialog.message()); await dialog.accept() })
+      const override = page.getByRole('button', { name: /Override \+ latest/ })
+      await override.click()
+      await page.getByText('Confirm the override.').waitFor()
+      assert.equal(prompts.length, 1)
+      await override.click()
+      await page.getByText('Recheck this source.').waitFor()
+      await page.getByRole('button', { name: /Install configured release/ }).click()
+      await page.getByText('no_update', { exact: true }).waitFor()
+      const requests = await page.evaluate(() => window.__serviceRouteFixture.calls.filter(call => call.kind === 'http').map(call => call.payload))
+      assert.deepEqual(requests, [
+        { process_name: 'Example', allow_override: true },
+        { process_name: 'Example', allow_override: true, confirm_major_version: 'v4.0.0' },
+        { process_name: 'Example', target: 'configured', allow_override: false, confirm_major_version: 'v3.0.1' },
+      ])
+      assert.match(prompts[1], /v4\.0\.0/)
+      assert.match(prompts[2], /v3\.0\.1/)
+    } finally { await browser.close() }
+  })
+
+  test(`${name}: Audiobookshelf shows held major guidance without offering a generic major install`, { timeout: 30000 }, async () => {
+    const browser = await browserType.launch({ headless: true })
+    try {
+      const page = await browser.newPage()
+      page.setDefaultTimeout(10000)
+      const held = { status: 'blocked', reason: 'major_update_requires_selection', current_version: '2.39.0', available_version: 'v2.39.0', major_update_available: true, major_update_version: 'v3.0.1' }
+      await open(page, {
+        route: 'Audiobookshelf', query: { utility: 'updates' },
+        inventory: [{ process_name: 'Audiobookshelf', config_key: 'audiobookshelf', config: {}, enabled: true, supports_manual_update: true, update_status: held }],
+        checks: [{ ...held, status: 'update_available', reason: null, current_version: '2.38.0' }],
+      })
+      await page.getByText(/Major update available: 2.39.0 → v3.0.1/).waitFor()
+      await page.getByText(/set release_version to v3.0.1/).waitFor()
+      assert.equal(await page.getByRole('button', { name: /Install update|Review major update/ }).count(), 0)
+      await page.getByRole('button', { name: /Check for updates/ }).click()
+      await page.getByRole('button', { name: /Install v2.39.0/ }).waitFor()
+      assert.equal(await page.evaluate(() => window.__serviceRouteFixture.calls.some(call => call.method === 'runUpdateInstall')), false)
+    } finally { await browser.close() }
+  })
+
   test(`${name}: service checks display backend errors inline and discard stale install offers`, { timeout: 60000 }, async () => {
     const browser = await browserType.launch({ headless: true })
     try {

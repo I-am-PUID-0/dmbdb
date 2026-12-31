@@ -68,6 +68,33 @@ for (const [name, type] of [['chromium', chromium], ['firefox', firefox]]) {
       assert.deepEqual(errors, [])
     } finally { await browser.close() }
   })
+  test(name + ': dashboard counts major offers but only selects an eligible same-major update', { timeout: 30000 }, async () => {
+    const { browser, page, errors } = await open(type)
+    try {
+      const major = {
+        status: 'update_available', current_version: '1.0.0', available_version: 'v2.0.0',
+        major_update_available: true, major_update_version: 'v2.0.0',
+      }
+      await page.evaluate(offer => dashboardProtectionFixture.setOffers({
+        'Provider A': offer, 'Provider B': { ...offer, available_version: 'v1.1.0' },
+      }), major)
+      await page.getByRole('button', { name: 'Check all' }).click()
+      await page.getByText(/2 major updates require individual review/).waitFor()
+      const a = row(page, 'Provider A')
+      const b = row(page, 'Provider B')
+      assert.equal(await a.getByRole('checkbox').isDisabled(), true)
+      assert.equal(await b.getByRole('checkbox').isChecked(), true)
+      await b.getByText(/Only v1.1.0 can be selected/).waitFor()
+      await page.getByRole('button', { name: 'Select available' }).click()
+      assert.equal(await a.getByRole('checkbox').isChecked(), false)
+      await page.getByRole('button', { name: /Install selected \(1\)/ }).click()
+      await review(page, 'Provider B').getByRole('button', { name: 'Protect & install update for Provider B' }).click()
+      await page.waitForFunction(() => dashboardProtectionFixture.snapshot().calls.some(call => call.kind === 'install'))
+      assert.deepEqual((await installs(page)).map(x => x.name), ['Provider B'])
+      assert.deepEqual(errors, [])
+    } finally { await browser.close() }
+  })
+
   test(name + ': updates use the same decision modal separately for each exact queued target', { timeout: 60000 }, async () => {
     const { browser, page, errors } = await open(type)
     try {

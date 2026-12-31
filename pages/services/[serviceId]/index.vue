@@ -49,6 +49,7 @@ import {
   configuredSourceTargetInstalled,
   resolveConfiguredSourceTarget,
 } from '~/helper/configuredSourceTarget.js'
+import { majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
 import { normalizeReleaseSelection } from '~/helper/sourceSelection.js'
 import {
   normalizeRuntimeLogLevelState,
@@ -68,6 +69,7 @@ import {
 import { isTpaServiceKey, selectTpaPublicRoute } from '~/helper/tpaPublicRoutes.js'
 import { formatTimestamp } from '~/helper/formatTimestamp.js'
 import {
+  dashboardProcessSourceIdentity,
   formatUpdateTiming,
   isDumbFrontendProcess,
   isUpdateTransportInterruption,
@@ -1649,6 +1651,27 @@ const updateNextCheckDisplay = computed(() => {
   return ts ? formatTimestamp(ts * 1000, uiStore.logTimestampFormat) : 'Not scheduled'
 })
 const updateStatusLabel = computed(() => updateStatus.value?.status || 'unknown')
+const majorVersion = computed(() => majorUpdateVersion(updateStatus.value))
+const majorHeld = computed(() => updateStatus.value?.reason === 'major_update_requires_selection' || sameMajorAlternative(updateStatus.value))
+// An override can resolve a different release than the saved source. A 409
+// supplies a review offer, never authorization to retry an installation.
+const majorChallenge = ref(null)
+let reviewGeneration = 0
+const resetMajorReview = () => {
+  reviewGeneration++
+  majorChallenge.value = null
+}
+watch([() => route.params.serviceId, currentServiceName, () => dashboardProcessSourceIdentity(service.value)], resetMajorReview)
+const installActionLabel = computed(() => {
+  if (updateInstallLoading.value) return 'Installing...'
+  if ((majorVersion.value && !majorHeld.value) || majorChallenge.value) return 'Review major update'
+  return majorHeld.value ? `Install ${updateAvailableVersion.value}` : 'Install update'
+})
+onMounted(() => window.addEventListener('dumb:session-change', resetMajorReview))
+onUnmounted(() => {
+  resetMajorReview()
+  window.removeEventListener('dumb:session-change', resetMajorReview)
+})
 const updateTimingSupported = computed(() => backendCapabilities.value?.update_timing_metrics === true)
 const updateTimingDisplay = computed(() => formatUpdateTiming(updateStatus.value))
 const infinidyskInstallInfo = computed(() => {
@@ -2384,6 +2407,7 @@ const runUpdateCheck = async () => {
   if (!updateSupported.value || !service.value?.process_name || updateOperationBusy.value) return
   const processName = service.value.process_name
   const startedAt = Date.now()
+  resetMajorReview()
   updateError.value = ''
   setServiceUpdateOperation(processName, {
     operation: 'checking',
@@ -2413,8 +2437,12 @@ const runUpdateCheck = async () => {
   })
 }
 
-const executeUpdateInstall = async (allowOverride, target, protectionOverride) => {
+const executeUpdateInstall = async (allowOverride, target, protectionOverride, review) => {
   if (!service.value?.process_name || updateOperationBusy.value) return
+  if (review.generation !== reviewGeneration) {
+    updateError.value = 'The service or session changed. Review the update again.'
+    return
+  }
   const processName = service.value.process_name
   const displayName = service.value?.name || processName
   const frontendSelfUpdate = isDumbFrontendProcess(processName, service.value?.config_key)
@@ -2431,6 +2459,7 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride) =
       allowOverride,
       target,
       protectionOverride,
+      review.version,
     )
     if (payload?.status === 'protection_required') {
       setServiceUpdateOperation(processName, {
@@ -2443,7 +2472,7 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride) =
       openMediaProtectionDecision(
         payload.media_protection,
         'install update',
-        (override) => executeUpdateInstall(allowOverride, target, override),
+        (override) => executeUpdateInstall(allowOverride, target, override, review),
       )
       return
     }
@@ -2554,8 +2583,24 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride) =
       return
     }
     const payload = error?.response?.data
+    const detail = payload?.detail
+    if (error?.response?.status === 409
+      && ['major_update_confirmation_required', 'major_update_target_changed'].includes(detail?.reason)) {
+      const version = majorUpdateVersion({ ...detail, major_update_available: true })
+      if (version && review.generation === reviewGeneration) {
+        majorChallenge.value = { version, current: detail.current_version, target, allowOverride }
+      }
+      setServiceUpdateOperation(processName, {
+        operation: 'idle',
+        progress: '',
+        error: detail.message || 'The update target changed. Check for updates and review the new version.',
+        completed_at: Date.now(),
+      })
+      return
+    }
     const message = String(
-      payload?.detail
+      detail?.message
+      || detail
       || payload?.message
       || error?.message
       || 'Failed to install update.'
@@ -2577,7 +2622,24 @@ const executeUpdateInstall = async (allowOverride, target, protectionOverride) =
 const runUpdateInstall = async (allowOverride = false, target = null) => {
   if (!updateSupported.value || !service.value?.process_name || updateOperationBusy.value) return
   updateError.value = ''
-  if (target === 'configured') {
+  const challenge = majorChallenge.value
+  const pending = challenge?.allowOverride === allowOverride && challenge.target === target ? challenge : null
+  const version = pending?.version || (!allowOverride && !majorHeld.value && majorVersion.value) || null
+  if (version && backendCapabilities.value?.major_update_confirmation !== true) {
+    updateError.value = 'This backend has not confirmed major update support. Refresh and check for updates again.'
+    return
+  }
+  if (!version && !allowOverride && !majorHeld.value && updateStatus.value?.major_update_available === true) {
+    updateError.value = 'The major version could not be verified. Check for updates again.'
+    return
+  }
+  if (version) {
+    const source = allowOverride ? ' This overrides the saved source for this install only.'
+      : target === 'configured' ? ' The saved selection will remain active.' : ''
+    if (!window.confirm(
+      `Install major update for ${currentServiceName.value}: ${pending?.current || updateCurrentVersion.value} → ${version}?\n\nThis may introduce breaking changes or migrate data. Review the release notes and back up your configuration and data first. The service will restart.${source}`,
+    )) return
+  } else if (target === 'configured') {
     const targetVersion = configuredTargetDisplay.value
     const targetKind = configuredTargetKind.value || 'source'
     const confirmed = window.confirm(`Install ${targetVersion} and restart this service? The saved ${targetKind} selection will remain active.`)
@@ -2586,10 +2648,12 @@ const runUpdateInstall = async (allowOverride = false, target = null) => {
     const confirmed = window.confirm('This service is pinned to a version, commit, or branch. Override and install the latest update?')
     if (!confirmed) return
   }
+  resetMajorReview()
+  const review = { version, generation: reviewGeneration }
   await requestMediaProtectionDecision(
     'update',
     'install update',
-    (override) => executeUpdateInstall(allowOverride, target, override),
+    (override) => executeUpdateInstall(allowOverride, target, override, review),
   )
 }
 
@@ -5741,7 +5805,7 @@ const serviceToolGroups = computed(() => [
           ? (updateOperationProgress.value || 'An update operation is running in the background.')
           : 'Check versions and install supported service updates.',
         visible: updateSupported.value,
-        status: updateOperationBusy.value ? 'Running' : '',
+        status: updateOperationBusy.value ? 'Running' : updatePanelOpen.value ? 'Open' : majorVersion.value ? 'Major update' : '',
         onSelect: toggleUpdatePanel,
       },
       {
@@ -5798,7 +5862,7 @@ watch(
 )
 
 const serviceToolsNeedAttention = computed(() => (
-  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
+  cleanuparrTransitionPanel.value?.needsAttention || updateOperationBusy.value || !!majorVersion.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
   || (isNzbDavService.value && (infinidyskV2NeedsAttention(infinidyskV2State.value.majorJob) || infinidyskV2NoticeVisible(infinidyskV2State.value.postgresJob)))
 ))
 
@@ -8321,8 +8385,22 @@ onMounted(async () => {
                     </div>
                     <div>Current version: <span class="text-slate-100">{{ updateCurrentVersion }}</span></div>
                     <div>Last check: <span class="text-slate-100">{{ updateLastCheckedDisplay }}</span></div>
-                    <div v-if="updateAvailableVersion">Available: <span class="text-slate-100">{{ updateAvailableVersion }}</span></div>
-                    <div>Status: <span class="text-slate-100">{{ updateStatusLabel }}</span></div>
+                    <div v-if="updateAvailableVersion && (!majorVersion || (majorHeld && updateStatusLabel === 'update_available'))">
+                      {{ majorHeld ? 'Eligible update' : 'Available' }}: <span class="text-slate-100">{{ updateAvailableVersion }}</span>
+                    </div>
+                    <div v-if="majorVersion || majorChallenge" class="dumb-alert dumb-alert--warning mt-2 flex max-w-xl items-start gap-2 p-3 leading-relaxed" role="status">
+                      <span class="material-symbols-rounded" aria-hidden="true">warning</span>
+                      <div class="min-w-0 space-y-1 break-words">
+                        <strong>Major update available: {{ majorChallenge?.current || updateCurrentVersion }} → {{ majorChallenge?.version || majorVersion }}</strong>
+                        <p>Automatic installation is withheld. Review the release notes for breaking changes and back up your data before upgrading.</p>
+                        <p v-if="majorChallenge?.allowOverride">Review this release with Override + latest. Your saved source will not change.</p>
+                        <p v-else-if="majorHeld && !majorChallenge && service?.config_key === 'audiobookshelf'">
+                          Back up Audiobookshelf configuration and metadata separately. In DUMB Config, enable <code>release_version_enabled</code> and set release_version to {{ majorVersion }}.
+                          Save to File, check for updates, then choose Install configured release.
+                        </p>
+                      </div>
+                    </div>
+                    <div v-else>Status: <span class="text-slate-100">{{ updateStatusLabel }}</span></div>
                     <div
                       v-if="infinidyskInstallMethodLabel"
                       class="mt-2 rounded border border-slate-700/60 bg-slate-950/40 p-2 space-y-1"
@@ -8374,7 +8452,7 @@ onMounted(async () => {
                       @click="runUpdateInstall(false)"
                     >
                       <span class="material-symbols-rounded !text-[18px]">download</span>
-                      <span>{{ updateInstallLoading ? 'Installing...' : 'Install update' }}</span>
+                      <span>{{ installActionLabel }}</span>
                     </button>
                     <button
                       v-if="configuredTargetNeedsInstall"

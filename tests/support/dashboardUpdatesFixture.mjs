@@ -36,7 +36,7 @@ const service = {
   return preflight(name)
  },
  async getMediaProtectionStatus(name){state.calls.push({kind:'status',name});return {active:[]}},
- async runUpdateCheck(name){state.calls.push({kind:'check',name});return {status:'update_available',current_version:'1.0',available_version:'2.0'}},
+ async runUpdateCheck(name){state.calls.push({kind:'check',name});return state.offers?.[name] || {status:'update_available',current_version:'1.0',available_version:'2.0'}},
  async runUpdateInstall(name,allow,target,protectionOverride){
   state.calls.push({kind:'install',name,allow,target,protectionOverride})
   if(state.late==='blocked'){state.late=false;const result={status:'blocked',message:'Source selection requires review'};state.processes.find(row=>row.process_name===name).update_status=result;return result}
@@ -70,6 +70,7 @@ app.component('ServiceCard',{props:['process'],emits:['install-update'],setup:(p
 app.mount('#app')
 window.dashboardProtectionFixture={
  ready:true,snapshot:()=>JSON.parse(JSON.stringify({calls:state.calls,toasts:state.toasts,rows:states.get('dashboardUpdateRows')?.value,progress:states.get('dashboardUpdateProgress')?.value})),
+ setOffers:offers=>{state.offers=offers},
  setMode:mode=>{state.mode=mode},setLate:(kind=true)=>{state.late=kind},
  setStatus:(result,held=false)=>{state.statusResult=result;state.statusHeld=held},
  releaseStatus:()=>{state.statusHeld=false;releaseStatus?.(state.statusResult);releaseStatus=null},

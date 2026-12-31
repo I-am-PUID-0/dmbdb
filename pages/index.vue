@@ -3,6 +3,7 @@ import { defineAsyncComponent, nextTick } from 'vue'
 import { useConfigStore } from '~/stores/config.js'
 import { useUiStore } from '~/stores/ui.js'
 import { useStatusStore } from '~/stores/status.js'
+import { majorUpdateVersion, sameMajorAlternative } from '~/helper/updateNotices.js'
 import { cardProtection } from '~/helper/cardPolicies.js'
 import { useGeekMetricsStore } from '~/stores/geekMetrics.js'
 import { useAuthStore } from '~/stores/auth.js'
@@ -184,7 +185,10 @@ const updateRowsByProcessName = computed(() => new Map(
   dashboardUpdateRows.value.map((row) => [row.process_name, row])
 ))
 const availableUpdateNames = computed(() => dashboardInstallableNames(dashboardUpdateRows.value))
-const availableUpdateCount = computed(() => availableUpdateNames.value.length)
+const majorUpdateCount = computed(() => dashboardUpdateRows.value.filter(row => majorUpdateVersion(row.update_status)).length)
+const availableUpdateCount = computed(() => dashboardUpdateRows.value.filter(row =>
+  dashboardUpdateCanInstall(row) || majorUpdateVersion(row.update_status),
+).length)
 const selectedInstallableNames = computed(() => {
   const available = new Set(availableUpdateNames.value)
   return selectedUpdateNames.value.filter((name) => available.has(name))
@@ -214,7 +218,8 @@ const retryProcessInventory = async () => {
 }
 
 const errorMessage = (error, fallback) => String(
-  error?.response?.data?.detail
+  error?.response?.data?.detail?.message
+  || error?.response?.data?.detail
   || error?.response?.data?.message
   || error?.message
   || fallback
@@ -338,7 +343,9 @@ const cleanupInstallCache = async () => {
   }
 }
 
-const updateStatusClass = (row) => ({
+const updateStatusClass = (row) => majorUpdateVersion(row.update_status) && row.operation === 'idle'
+  ? 'border-amber-500/50 bg-amber-500/10'
+  : ({
   update_available: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
   updated: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
   up_to_date: 'border-sky-500/40 bg-sky-500/10 text-sky-200',
@@ -458,7 +465,7 @@ const checkAllDashboardUpdates = async () => {
     const count = availableUpdateCount.value
     toast.success({
       title: 'Update check complete',
-      message: `${count} update${count === 1 ? '' : 's'} available${failures ? `; ${failures} check${failures === 1 ? '' : 's'} failed` : ''}.`,
+      message: `${count} update${count === 1 ? '' : 's'} available${majorUpdateCount.value ? `; ${majorUpdateCount.value} major for review` : ''}${failures ? `; ${failures} check${failures === 1 ? '' : 's'} failed` : ''}.`,
     })
   } finally {
     checkingAllUpdates.value = false
@@ -491,6 +498,7 @@ const installDashboardUpdates = async (requestedNames) => {
           && (live?.config?.enabled === true || live?.config?.enabled === 'true'
             || (live?.config?.enabled == null && (live.enabled === true || live.enabled === 'true')))
           && live?.supports_manual_update === true
+          && !(live.update_status?.major_update_available === true && !sameMajorAlternative(live.update_status))
           && String(live.config_key || live.key || '').trim() === row?.config_key
           && dashboardProcessSourceIdentity(live) === row?.source_identity
           && (!liveVersion || liveVersion === initialLiveVersions.get(processName) || liveVersion === row?.update_status?.available_version)
@@ -761,7 +769,8 @@ watch(minimalMode, enabled => {
 watch(() => processesStore.getProcessesList.map(service => [
   service.process_name, service.config?.enabled, service.supports_manual_update,
   service.config_key, service.key,
-  service.update_status?.available_version,
+  service.update_status?.available_version, service.update_status?.major_update_available,
+  service.update_status?.major_update_version,
   dashboardProcessSourceIdentity(service),
 ]), () => {
   if (mediaProtectionDecision.value && !mediaProtectionDecision.value.isCurrent()) closeDashboardProtectionDecision()
@@ -1329,7 +1338,7 @@ onUnmounted(() => {
             </button>
             <button
               class="dumb-button !px-3 !py-2 !gap-1"
-              :disabled="dashboardUpdateBusy || !availableUpdateCount"
+              :disabled="dashboardUpdateBusy || !availableUpdateNames.length"
               @click="selectAllAvailableUpdates"
             >
               Select available
@@ -1347,6 +1356,9 @@ onUnmounted(() => {
           </div>
           <div class="dashboard-update-muted text-xs">
             {{ availableUpdateCount }} available · {{ dashboardUpdateRows.length }} update-capable
+            <span v-if="majorUpdateCount" class="block" role="status">
+              {{ majorUpdateCount }} major {{ majorUpdateCount === 1 ? 'update requires' : 'updates require' }} individual review. Bulk installs skip major versions.
+            </span>
           </div>
         </div>
 
@@ -1532,7 +1544,9 @@ onUnmounted(() => {
                 :disabled="dashboardUpdateBusy || !dashboardUpdateCanInstall(row)"
                 :aria-label="'Select update for ' + row.process_name"
                 class="mt-1 size-4 accent-emerald-500 md:mt-0"
-                :title="dashboardUpdateStatus(row) === 'blocked' ? 'Review the saved source target on this service page.' : 'Select this update.'"
+                :title="majorUpdateVersion(row.update_status) && !dashboardUpdateCanInstall(row)
+                  ? 'Review this major update on the service page.'
+                  : dashboardUpdateStatus(row) === 'blocked' ? 'Review the saved source target on this service page.' : 'Select this update.'"
               />
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
@@ -1543,11 +1557,18 @@ onUnmounted(() => {
                 </div>
                 <div class="mt-1 text-xs text-slate-400">
                   Current: {{ row.update_status?.current_version || row.current_version || 'unknown' }}
-                  <template v-if="row.update_status?.available_version">
+                  <template v-if="row.update_status?.available_version && (!majorUpdateVersion(row.update_status) || dashboardUpdateCanInstall(row))">
                     · Available: <span class="text-slate-200">{{ row.update_status.available_version }}</span>
                   </template>
                 </div>
-                <div v-if="row.error || row.update_status?.message" class="mt-1 text-xs" style="color: var(--app-text)">
+                <div v-if="majorUpdateVersion(row.update_status)" class="mt-1 break-words text-xs" style="color: var(--app-text)">
+                  <strong>Major: {{ majorUpdateVersion(row.update_status) }}</strong> · May include breaking changes. Review release notes and back up first.
+                  <span v-if="sameMajorAlternative(row.update_status)">
+                    <template v-if="dashboardUpdateCanInstall(row)">Only {{ row.update_status.available_version }} can be selected here.</template>
+                    Choose the exact major release in DUMB Config to upgrade.
+                  </span>
+                </div>
+                <div v-if="row.error || (row.update_status?.message && !majorUpdateVersion(row.update_status))" class="mt-1 text-xs" style="color: var(--app-text)">
                   {{ row.error || row.update_status.message }}
                 </div>
                 <div v-if="dashboardMediaProtectionSupported" class="mt-2 space-y-1 text-xs text-slate-300" data-update-protection>
@@ -1579,7 +1600,7 @@ onUnmounted(() => {
                 </div>
               </div>
               <NuxtLink
-                :to="{ name: 'services-serviceId', params: { serviceId: row.process_name } }"
+                :to="{ name: 'services-serviceId', params: { serviceId: row.process_name }, query: majorUpdateVersion(row.update_status) ? { utility: 'updates' } : {} }"
                 class="col-start-2 text-xs text-sky-300 hover:text-sky-200 md:col-start-auto"
                 @click="updatesPanelOpen = false"
               >

@@ -277,13 +277,14 @@ export const processRepository = () => ({
     })
     return data
   },
-  async runUpdateInstall(processName, allowOverride = false, target = null, protectionOverride = null) {
+  async runUpdateInstall(processName, allowOverride = false, target = null, protectionOverride = null, confirmMajorVersion = null) {
     return exclusiveAction(processName, async () => {
       const payload = {
         process_name: processName,
         allow_override: allowOverride
       }
       if (target) payload.target = target
+      if (confirmMajorVersion) payload.confirm_major_version = confirmMajorVersion
       if (protectionOverride) payload.protection_override = protectionOverride
       const { data } = await axios.post('/api/process/update-install', payload)
       return data

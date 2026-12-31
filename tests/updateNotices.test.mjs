@@ -82,6 +82,13 @@ test('explicit pins and branch or commit updates remain actionable', () => {
   assert.equal(aboutUpdateLabel({ available_version: 'dev-abcdef' }, '1.92.0-dev.26'), 'Update available')
 })
 
+test('major notices compare the reviewed version, not a held same-major release', () => {
+  const offer = { type: 'available', available_version: 'v2.39.0', major_update_available: true, major_update_version: 'v3.0.1' }
+  assert.equal(aboutUpdateLabel(offer, 'v2.39.0'), 'Major update available')
+  assert.equal(aboutUpdateLabel(offer, 'v3.0.1'), '')
+  assert.equal(aboutUpdateLabel({ ...offer, major_update_available: false }, 'v2.39.0'), '')
+})
+
 test('fresh installed process version filters stale notices without deleting history', () => {
   const available = { type: 'available', process_name: 'DUMB Frontend', current_version: '1.90.0', available_version: '1.91.0' }
   const info = { ...available, type: 'info', message: 'Manual target information' }
