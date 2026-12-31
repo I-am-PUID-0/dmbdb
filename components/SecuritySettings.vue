@@ -61,10 +61,13 @@ const revision = ref('')
 const changed = computed(() => JSON.stringify(draft.value) !== initial.value)
 const conflict = computed(() => props.overview.revision !== revision.value || JSON.stringify(saved.value) !== initial.value)
 function revert() {
-  // Carry saved custom/overridden budgets even through Disabled. Never
-  // mistake an imprecise value received over JSON for a preset default.
+  // Legacy Disabled retains the last budget, but its controller rejects a
+  // preset override. Recognize only advertised defaults, never a guessed size.
+  const defaults = saved.value.profile === 'disabled' && !supportsBudget.value
+    ? ['minimal', 'standard', 'enhanced']
+    : [saved.value.profile]
   followPresetBudget.value = saved.value.profile !== 'custom' && savedBudget.value !== null
-    && savedBudget.value === budgetMiB(props.overview.presets[saved.value.profile]?.max_mb)
+    && defaults.some(key => savedBudget.value === budgetMiB(props.overview.presets[key]?.max_mb))
   draft.value = { ...saved.value }
   initial.value = JSON.stringify(saved.value)
   revision.value = props.overview.revision

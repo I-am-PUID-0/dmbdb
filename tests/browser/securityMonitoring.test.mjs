@@ -817,9 +817,18 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     await visible('In the recent preview')
     assert.equal(await currentFilter.count(), 0)
     assert.equal(await recentFilter.inputValue(), '')
+    // Losing freshness while reviewing a filtered current queue must return
+    // to the unfiltered preview, not present a stale condition as current.
+    await click('Review current findings')
+    await currentFilter.selectOption('Media')
+    await visible('Only in the current set')
     state.failRefresh = true
     await click('Refresh snapshot')
     await visible('Stale snapshot')
+    await main.getByRole('heading', { name: 'Recent findings', exact: true }).waitFor()
+    assert.equal(await recentFilter.inputValue(), '')
+    assert.equal(await currentFilter.count(), 0)
+    assert.equal(await main.getByText('Only in the current set', { exact: true }).count(), 0)
     await visible('Last snapshot: Historical')
     assert.doesNotMatch(await main.innerText(), /Evidence now|Sampling slowed|Partial network coverage/)
     state.failRefresh = false
@@ -932,6 +941,79 @@ for (const [name, engine] of [['Chromium', chromium], ['Firefox', firefox]]) {
     assert.doesNotMatch(await main.innerText(), /unexpected-private-value/)
     await fits()
     assert.deepEqual(errors, [])
+    assert.deepEqual(unexpected, [])
+  })
+
+  test(name + ': legacy Disabled carries an old preset without forcing a budget override', { timeout: 90000 }, async t => {
+    state = {
+      supported: true, available: true, calls: [], installation: 'fixture-monitor', revision: 'a',
+      settings: { ...presets.standard }, legacyBudget: true,
+    }
+    const browser = await engine.launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage({ viewport: { width: 360, height: 780 } })
+    page.setDefaultTimeout(12000)
+    await page.route('**/*', route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.fulfill({ status: 200, json: [] }))
+    await page.addInitScript(() => {
+      localStorage.setItem('dumb_access_token', 'fixture-dashboard')
+      localStorage.setItem('dumb_remember_me', 'true')
+    })
+    await page.goto(origin + '/dumb-security')
+    const main = page.locator('main.security')
+    const click = label => main.getByRole('button', { name: label, exact: true }).click()
+    const budget = main.getByLabel('Storage budget (MiB)', { exact: true })
+    const save = async () => {
+      const before = state.revision
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/dumb-security/settings') && r.request().method() === 'PUT'),
+        click('Save settings'),
+      ])
+      assert.equal(response.status(), 200)
+      await main.getByText('Unsaved changes').waitFor({ state: 'hidden' })
+      const { payload } = state.calls.filter(c => c.method === 'PUT').at(-1)
+      assert.equal(payload.expected_revision, before)
+      return payload.settings
+    }
+    await click('Settings')
+    await click('Minimal')
+    assert.deepEqual(await save(), { profile: 'minimal' })
+    assert.equal(state.settings.max_mb, 25)
+    await click('Disabled')
+    assert.deepEqual(await save(), { profile: 'disabled' })
+    assert.equal(state.settings.max_mb, 25)
+    await click('Enhanced')
+    assert.deepEqual(await save(), { profile: 'enhanced' })
+    assert.equal(state.settings.max_mb, 500)
+    await click('Disabled')
+    assert.deepEqual(await save(), { profile: 'disabled' })
+    await click('Minimal')
+    assert.equal(await budget.inputValue(), '25')
+    await main.getByText(/Reducing the saved budget from 500 MiB/).waitFor()
+    await budget.fill('768')
+    await click('Standard')
+    assert.equal(await budget.inputValue(), '768')
+    await click('Custom')
+    assert.equal((await save()).max_mb, 768)
+    await click('Disabled')
+    assert.deepEqual(await save(), { profile: 'disabled' })
+    await click('Enhanced')
+    assert.equal(await budget.inputValue(), '768')
+
+    // The same numeric budget can be an intentional override on a modern
+    // controller. Do not infer a legacy preset from it when support is known.
+    await click('Discard changes')
+    state.legacyBudget = false
+    state.storage = { minimum_budget_mb: 1 }
+    await click('Refresh snapshot')
+    await click('Standard')
+    await budget.fill('25')
+    assert.deepEqual(await save(), { profile: 'standard', max_mb: 25 })
+    await click('Disabled')
+    assert.deepEqual(await save(), { profile: 'disabled' })
+    await click('Enhanced')
+    assert.equal(await budget.inputValue(), '25')
+    assert.deepEqual(await save(), { profile: 'enhanced', max_mb: 25 })
     assert.deepEqual(unexpected, [])
   })
 
