@@ -291,7 +291,8 @@ export const processRepository = () => ({
       if (isCurrent() !== true) {
         throw Object.assign(new Error('Update approval changed before dispatch.'), { code: 'UPDATE_CONSENT_CHANGED' })
       }
-      const { data } = await axios.post('/api/process/update-install', payload)
+      // Consent is tied to this session. A 401 requires a new user decision.
+      const { data } = await axios.post('/api/process/update-install', payload, { skipAuthReplay: true })
       return data
     })
   },
